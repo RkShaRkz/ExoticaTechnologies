@@ -17,18 +17,34 @@ class ModuleWriteGraphContext(
     private val originalVariant: ShipVariantAPI,
     private val graphs: List<ShipVariantAPI>,
     private val displayVariant: ShipVariantAPI?,
-    private val displayOriginalVariant: ShipVariantAPI?
+    private val displayOriginalVariant: ShipVariantAPI?,
+    shipRootAnchor: ShipVariantAPI? = null
 ) {
     private val graphSlotPaths: IdentityHashMap<ShipVariantAPI, String> = IdentityHashMap()
     private val graphRootPaths: IdentityHashMap<ShipVariantAPI, Optional<String>> = IdentityHashMap()
+    private val slotAnchor: ShipVariantAPI = shipRootAnchor ?: originalVariant
 
     init {
         for (graph in graphs) {
-            var rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(originalVariant, graph)
+            var rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, graph)
+            if (!rootPath.isPresent() && slotAnchor !== originalVariant) {
+                rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(originalVariant, graph)
+            }
             // A display module tab is a detached clone whose own id may be shared by several
             // modules, so place it through the member variant it is editing instead of guessing.
             if (!rootPath.isPresent() && graph === displayVariant && displayOriginalVariant != null) {
-                rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(originalVariant, displayOriginalVariant)
+                rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, displayOriginalVariant)
+                if (!rootPath.isPresent() && slotAnchor !== originalVariant) {
+                    rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(originalVariant, displayOriginalVariant)
+                }
+            }
+            // A module/member original graph can be placed inside the ship-root anchor even when the
+            // anchor cannot be placed inside the module graph (child-member write case).
+            if (!rootPath.isPresent() && graph === originalVariant && slotAnchor !== originalVariant) {
+                val originalInAnchor = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, originalVariant)
+                if (originalInAnchor.isPresent()) {
+                    rootPath = originalInAnchor
+                }
             }
             graphRootPaths[graph] = rootPath
             graphSlotPaths[graph] = if (rootPath.isPresent()) {

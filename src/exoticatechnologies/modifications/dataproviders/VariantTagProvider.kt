@@ -313,7 +313,12 @@ open class VariantTagProvider : AbstractDataProvider(), ModuleSlotDataProvider {
         }
 
         val displayMemberVariant = getRefitDisplayMemberVariant(member).firstOrNull()
-        val context = ModuleWriteGraphContext(originalVariant, graphs, displayVariant, displayMemberVariant)
+        val shipRootAnchor = when {
+            rootGraph != null && rootGraph.stationModules.isNotEmpty() -> rootGraph
+            originalVariant.stationModules.isNotEmpty() -> originalVariant
+            else -> rootGraph
+        }
+        val context = ModuleWriteGraphContext(originalVariant, graphs, displayVariant, displayMemberVariant, shipRootAnchor)
         val writtenSlotPathOptional = context.findWrittenSlotPath(variant)
         val writtenSlotPath: String? = if (writtenSlotPathOptional.isPresent()) {
             writtenSlotPathOptional.get()
