@@ -189,10 +189,11 @@ public class ExoticaTechHM extends BaseHullMod {
         // above returns it ONLY when `member` is the refit-selected member; while a CHILD module is
         // being edited, checkRefitVariant(root) falls back to the root's own variant, so the
         // display tree is skipped and its stale hullmod survives the uninstall via refit confirm.
-        // getRefitDisplayVariant() reads RefitButtonAdder.variant for whatever member is selected,
-        // so the display tree is stripped regardless of selection. Null-safe (no-op) when the refit
-        // screen is closed, keeping the per-frame advanceInCampaign strip cheap.
-        ShipVariantAPI displayVariant = RefitButtonAdderKt.getRefitDisplayVariant();
+        // getRefitDisplayVariant(member) reaches that display tree only when it belongs to this
+        // ship, so stripping one ship's modules cannot remove the highlight from another ship
+        // that happens to share the same hull. Null-safe (no-op) when the refit screen is closed,
+        // keeping the per-frame advanceInCampaign strip cheap.
+        ShipVariantAPI displayVariant = RefitButtonAdderKt.getRefitDisplayVariant(member);
         if (displayVariant != null && displayVariant != shipVariant && displayVariant != refitVariant) {
             stripTree(displayVariant);
         }
