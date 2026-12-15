@@ -26,33 +26,51 @@ class ModuleWriteGraphContext(
 
     init {
         for (graph in graphs) {
-            var rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, graph)
-            if (!rootPath.isPresent() && slotAnchor !== originalVariant) {
-                rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(originalVariant, graph)
-            }
-            // A display module tab is a detached clone whose own id may be shared by several
-            // modules, so place it through the member variant it is editing instead of guessing.
-            if (!rootPath.isPresent() && graph === displayVariant && displayOriginalVariant != null) {
-                rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, displayOriginalVariant)
-                if (!rootPath.isPresent() && slotAnchor !== originalVariant) {
-                    rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(originalVariant, displayOriginalVariant)
-                }
-            }
-            // A module/member original graph can be placed inside the ship-root anchor even when the
-            // anchor cannot be placed inside the module graph (child-member write case).
-            if (!rootPath.isPresent() && graph === originalVariant && slotAnchor !== originalVariant) {
-                val originalInAnchor = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, originalVariant)
-                if (originalInAnchor.isPresent()) {
-                    rootPath = originalInAnchor
-                }
-            }
-            graphRootPaths[graph] = rootPath
+            graphRootPaths[graph] = resolveGraphRootPath(graph)
+        }
+        for (graph in graphs) {
+            val rootPath = graphRootPaths[graph] ?: Optional.empty()
             graphSlotPaths[graph] = if (rootPath.isPresent()) {
                 rootPath.get()
             } else {
                 ModuleSlotPathsUtils.UNPLACED_INDICATOR
             }
         }
+    }
+
+    private fun resolveGraphRootPath(graph: ShipVariantAPI): Optional<String> {
+        var rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, graph)
+        if (!rootPath.isPresent() && slotAnchor !== originalVariant) {
+            rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(originalVariant, graph)
+        }
+        // A display module tab is a detached clone whose own id may be shared by several
+        // modules, so place it through the member variant it is editing instead of guessing.
+        if (!rootPath.isPresent() && graph === displayVariant && displayOriginalVariant != null) {
+            if (originalVariant === displayOriginalVariant) {
+                val known = graphRootPaths[originalVariant]
+                if (known != null) {
+                    rootPath = known
+                } else {
+                    val computed = resolveGraphRootPath(originalVariant)
+                    graphRootPaths[originalVariant] = computed
+                    rootPath = computed
+                }
+            } else {
+                rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, displayOriginalVariant)
+                if (!rootPath.isPresent() && slotAnchor !== originalVariant) {
+                    rootPath = ModuleSlotPathsUtils.findGraphRootSlotPath(originalVariant, displayOriginalVariant)
+                }
+            }
+        }
+        // A module/member original graph can be placed inside the ship-root anchor even when the
+        // anchor cannot be placed inside the module graph (child-member write case).
+        if (!rootPath.isPresent() && graph === originalVariant && slotAnchor !== originalVariant) {
+            val originalInAnchor = ModuleSlotPathsUtils.findGraphRootSlotPath(slotAnchor, originalVariant)
+            if (originalInAnchor.isPresent()) {
+                rootPath = originalInAnchor
+            }
+        }
+        return rootPath
     }
 
     /**
