@@ -32,8 +32,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-import static exoticatechnologies.util.FleetMemberUtils.findMemberByVariantId;
-
 /**
  * Class representing the "exoticatech" hullmod placed on every ship/module after installing an {@link Modification}
  * on it. This hullmod is actually in charge of 'installing' exoticas/upgrades and calling their relevant methods
@@ -50,9 +48,9 @@ public class ExoticaTechHM extends BaseHullMod {
         ShipModifications mods = ShipModFactory.generateForFleetMember(member);
         ShipVariantAPI memberRefitVarient = RefitButtonAdderKt.checkRefitVariant(member);
 
-        // Anchor first: prefer stable root-member attribution (ship-scoped). If successful,
-        // we may still need the root variant id for child-display gate and hierarchy mapping,
-        // but we avoid anchoring to the child when the hierarchy map is cold.
+        // Anchor first: stable root-member attribution (ship-scoped) is authoritative. The
+        // root variant id only marks the child-display gate; it must never remap the live root,
+        // because identical hulls share the same variant id.
         FleetMemberAPI resolvedRootMember = FleetMemberUtils.resolveWholeShipRootMember(member);
         if (resolvedRootMember == null) {
             resolvedRootMember = member;
@@ -74,14 +72,6 @@ public class ExoticaTechHM extends BaseHullMod {
             rootVariantId = ModuleVariantHierarchy.findRootVariantId(variant.getHullVariantId());
         }
         FleetMemberAPI rootMember = resolvedRootMember;
-        if (rootVariantId != null && resolvedRootMember == member) {
-            FleetMemberAPI foundRoot = findMemberByVariantId(member, rootVariantId);
-            if (foundRoot != null) rootMember = foundRoot;
-        } else if (rootVariantId != null && resolvedRootMember != member) {
-            // The hierarchy might know a canonical root id; try to map back to a live member
-            FleetMemberAPI foundRoot = findMemberByVariantId(member, rootVariantId);
-            if (foundRoot != null) rootMember = foundRoot;
-        }
 
         // Whole-ship modifications via a variant-tree walk (NOT the identity-based hierarchy, which
         // collapses children to rootFM after fixVariant). Includes the root's own mods.
@@ -189,10 +179,11 @@ public class ExoticaTechHM extends BaseHullMod {
         // above returns it ONLY when `member` is the refit-selected member; while a CHILD module is
         // being edited, checkRefitVariant(root) falls back to the root's own variant, so the
         // display tree is skipped and its stale hullmod survives the uninstall via refit confirm.
-        // getRefitDisplayVariant() reads RefitButtonAdder.variant for whatever member is selected,
-        // so the display tree is stripped regardless of selection. Null-safe (no-op) when the refit
-        // screen is closed, keeping the per-frame advanceInCampaign strip cheap.
-        ShipVariantAPI displayVariant = RefitButtonAdderKt.getRefitDisplayVariant();
+        // getRefitDisplayVariant(member) reaches that display tree only when it belongs to this
+        // ship, so stripping one ship's modules cannot remove the highlight from another ship
+        // that happens to share the same hull. Null-safe (no-op) when the refit screen is closed,
+        // keeping the per-frame advanceInCampaign strip cheap.
+        ShipVariantAPI displayVariant = RefitButtonAdderKt.getRefitDisplayVariant(member);
         if (displayVariant != null && displayVariant != shipVariant && displayVariant != refitVariant) {
             stripTree(displayVariant);
         }
@@ -270,8 +261,9 @@ public class ExoticaTechHM extends BaseHullMod {
             return;
         }
 
-        // wholeShipMods is deduped by hullVariantId in getWholeShipMods, so each installation is
-        // iterated exactly once even when the same logical variant exists as stock/REFIT/combat clones.
+        // wholeShipMods is deduped by (member id, hullVariantId, slot path) in getWholeShipMods, so
+        // each installation is iterated exactly once even when the same logical variant exists as
+        // stock/REFIT/combat clones or as identical sibling modules.
         for (ShipModifications shipMods : wholeShipMods) {
             for (Upgrade upgrade : UpgradesHandler.UPGRADES_LIST) {
                 int level = shipMods.getUpgrade(upgrade);
