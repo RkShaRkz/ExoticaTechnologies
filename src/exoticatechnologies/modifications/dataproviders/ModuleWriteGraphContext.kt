@@ -47,7 +47,8 @@ class ModuleWriteGraphContext(
         if (!rootPath.isPresent() && slotAnchor !== originalVariant) {
             val originalRoot = resolveOriginalRootPath()
             if (originalRoot.isPresent()) {
-                if (graph === originalVariant) {
+                val isSameAsOriginal = graph === originalVariant || (graph === displayVariant && displayOriginalVariant === originalVariant)
+                if (isSameAsOriginal) {
                     rootPath = originalRoot
                 } else {
                     val isDifferentDisplayOriginal = graph === displayVariant && displayOriginalVariant != null && displayOriginalVariant !== originalVariant
