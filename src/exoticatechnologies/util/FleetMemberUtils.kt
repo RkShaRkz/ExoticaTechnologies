@@ -374,6 +374,16 @@ object FleetMemberUtils {
         }
 
         if (runningFromRefitScreen()) {
+            // Unnamed root-shaped actors are refit working copies (or otherwise unattributed roots).
+            // Never remap them to the screen-cached refit root by hull/module-id similarity:
+            // identical multi-module ships share hull ids and this causes cross-fleet contamination.
+            // Fail closed unless the actor is a real child module that can be proven to belong to
+            // the cached root by instance/slot-path containment.
+            val actorVariant = member.variant
+            if (actorVariant != null && actorVariant.stationModules.isNotEmpty()) {
+                return null
+            }
+
             val refitRoot = RefitButtonAdder.getRootMember() ?: return null
             val targetId = refitRoot.id
             for (fleet in activeFleets) {
@@ -389,11 +399,11 @@ object FleetMemberUtils {
     }
 
     /**
-     * Whether [root]'s variant tree carries [member]'s variant by variant-id STRING equality - that
-     * is, whether [member] is [root] itself or one of its station modules.
+     * Whether [root]'s variant tree carries [member]'s variant by proven instance ownership.
      *
-     * String-only by design: two identical hulls share a hullVariantId, and `===` on variants is not
-     * dependable across fixVariant churn / refit cloning. Fails closed when a variant cannot be read.
+     * Identity/containment is instance-based: identical-hull fleet members and modules share hull
+     * variant ids, so hull-id equality is NOT sufficient. Accept only same variant instance or a
+     * proven slot-path/instance containment in the root's module graph.
      */
     private fun rootCarriesModule(root: FleetMemberAPI, member: FleetMemberAPI): Boolean {
         val rootVariant = root.variant
@@ -401,14 +411,15 @@ object FleetMemberUtils {
         if (rootVariant == null || memberVariant == null) {
             return false
         }
-        val memberVariantId = memberVariant.hullVariantId
-        if (memberVariantId == null || memberVariantId.isEmpty()) {
-            return false
-        }
-        if (rootVariant.hullVariantId == memberVariantId) {
+        if (rootVariant === memberVariant) {
             return true
         }
-        return rootVariant.stationModules.values.contains(memberVariantId)
+        if (treeInstanceContains(rootVariant, memberVariant)) {
+            return true
+        }
+        // Fallback for equivalent-but-not-identical instances: accept only when the candidate root
+        // contains the exact target instance at a concrete slot path.
+        return ModuleSlotPathsUtils.findInstanceSlotPath(rootVariant, memberVariant).isPresent
     }
 
     /**
