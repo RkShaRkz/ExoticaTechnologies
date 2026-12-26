@@ -326,9 +326,9 @@ object FleetMemberUtils {
      *   displayed — [RefitButtonAdder.rootMember], cached from the UI — is the unambiguous
      *   anchor for the ship being refitted, even when transient station‑module members
      *   enter the flow. FleetMember ids are stable across churn.
-     * - **Outside refit** (planet‑side exoticatech shop / campaign): the entering [member]
-     *   itself is the real root FleetMemberAPI the flow was invoked for. Its id is stable,
-     *   so anchor directly; never cross‑fleet scan.
+     * - **Outside refit** (planet‑side exoticatech shop / campaign): a named [member] anchors on
+     *   itself by stable id. Unnamed/transient actors have no safe screen anchor, so fail
+     *   closed (`null`); never cross‑fleet scan.
      * - **Named members**: if [FleetMemberAPI.getShipName] is non‑empty, the member always
      *   anchors on itself. FleetMember ids are consulted only when no other identifier exists.
      *
@@ -346,8 +346,9 @@ object FleetMemberUtils {
      *
      * A child‑module member carries no ship name (`member.shipName.isNullOrEmpty()`).
      * In this case the refit screen cache is the only source of attribution. The cached
-     * root must additionally carry that module, checked by variant‑id STRING equality;
-     * never `===` on variants, which reshuffle across fixVariant churn and refit cloning.
+     * root must additionally provably carry that module by instance/slot-path containment
+     * ([rootCarriesModule]); never `===` on variants, which reshuffle across fixVariant churn and
+     * refit cloning, and never hull/module-id equality (identical modules share IDs).
      *
      * ## Fail‑closed directive (plan‑rev11)
      *
@@ -356,7 +357,8 @@ object FleetMemberUtils {
      * the entering module, return null. The caller MUST then perform ZERO whole‑ship work —
      * never fall back to a transient/child FMAPI, whose id reshuffles every query.
      *
-     * The refit cache must not be consulted outside the refit screen: the planet‑side
+     * Outside refit, unnamed actors likewise fail closed (`null`) because there is no safe screen
+     * anchor. The refit cache must not be consulted outside the refit screen: the planet‑side
      * exoticatech dialog reports the REFIT tab as current while the cache holds the last
      * ship refitted, which previously caused installs to bleed onto the wrong ship.
      *
@@ -395,7 +397,9 @@ object FleetMemberUtils {
             }
             return null
         }
-        return member
+
+        // Outside refit there is no safe screen anchor for unnamed child actors; fail closed.
+        return null
     }
 
     /**
@@ -411,6 +415,10 @@ object FleetMemberUtils {
         if (rootVariant == null || memberVariant == null) {
             return false
         }
+        val memberVariantId = memberVariant.hullVariantId
+        if (memberVariantId == null || memberVariantId.isEmpty()) {
+            return false
+        }
         if (rootVariant === memberVariant) {
             return true
         }
@@ -419,7 +427,7 @@ object FleetMemberUtils {
         }
         // Fallback for equivalent-but-not-identical instances: accept only when the candidate root
         // contains the exact target instance at a concrete slot path.
-        return ModuleSlotPathsUtils.findInstanceSlotPath(rootVariant, memberVariant).isPresent
+        return ModuleSlotPathsUtils.findInstanceSlotPath(rootVariant, memberVariant).isPresent()
     }
 
     /**
