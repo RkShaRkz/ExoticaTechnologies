@@ -92,6 +92,7 @@ open class VariantTagProvider : AbstractDataProvider(), ModuleSlotDataProvider {
         cache.clear()
         lastWrite.clear()
         accessCounter = 0
+        ModuleSlotPathsUtils.clearCache()
     }
 
     override fun get(member: FleetMemberAPI, variant: ShipVariantAPI): ShipModifications? {
@@ -106,7 +107,10 @@ open class VariantTagProvider : AbstractDataProvider(), ModuleSlotDataProvider {
      * Reads a module's tags through a cache keyed by its actual slot.
      *
      * Tree walks already know the slot, and plain reads can usually derive it; without that key a
-     * fuzzy hull-id hit could return a sibling module's cached modifications.
+     * fuzzy hull-id hit could return a sibling module's cached modifications. The slot lookup is
+     * deferred until a cache is actually usable (and memoized by object identity in
+     * [ModuleSlotPathsUtils]), so cold per-frame reads never pay for tree walks just to check a
+     * cache that does not exist yet.
      */
     private fun findModifications(
         member: FleetMemberAPI,
@@ -114,7 +118,6 @@ open class VariantTagProvider : AbstractDataProvider(), ModuleSlotDataProvider {
         requestedSlotPath: Optional<String>
     ): ShipModifications? {
         val variantId = variant.hullVariantId
-        val slotPath = resolveSlotPath(member, variant, requestedSlotPath)
 
         // Periodic sweep for members whose cached data age has exceeded the TTL
         if (++accessCounter % CLEANUP_INTERVAL == 0L) {
@@ -122,7 +125,7 @@ open class VariantTagProvider : AbstractDataProvider(), ModuleSlotDataProvider {
         }
 
         val memberCache = cache[member]
-        if (memberCache != null && slotPath.isPresent()) {
+        if (memberCache != null) {
             val writeTime = lastWrite[member]
             if (writeTime != null) {
                 // TTL is measured from the last WRITE, not the last read. A member read every
@@ -140,9 +143,12 @@ open class VariantTagProvider : AbstractDataProvider(), ModuleSlotDataProvider {
                     lastWrite.remove(member)
                     // fall through to tag read below
                 } else {
-                    val cachedMods = findCachedModifications(memberCache, variantId, slotPath.get())
-                    if (cachedMods != null) {
-                        return cachedMods
+                    val slotPath = resolveSlotPath(member, variant, requestedSlotPath)
+                    if (slotPath.isPresent()) {
+                        val cachedMods = findCachedModifications(memberCache, variantId, slotPath.get())
+                        if (cachedMods != null) {
+                            return cachedMods
+                        }
                     }
                 }
             }
@@ -155,6 +161,7 @@ open class VariantTagProvider : AbstractDataProvider(), ModuleSlotDataProvider {
         val fresh = getFromVariant(variant)
         if (fresh != null) {
             if (!StarsectorAPIInteractor.runningFromRefitOrFleetScreen()) {
+                val slotPath = resolveSlotPath(member, variant, requestedSlotPath)
                 rememberModificationsInCache(member, variantId, fresh, slotPath)
             }
             return fresh

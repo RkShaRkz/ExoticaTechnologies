@@ -2,6 +2,7 @@ package exoticatechnologies.util
 
 import com.fs.starfarer.api.combat.ShipVariantAPI
 import exoticatechnologies.util.datastructures.Optional
+import java.lang.ref.WeakReference
 
 /**
  * Callback for [ModuleSlotPathsUtils.forEachModuleVariantWithSlotPath].
@@ -43,6 +44,127 @@ object ModuleSlotPathsUtils {
     const val UNPLACED_INDICATOR: String = "$\$UNPLACED$$"
 
     private const val SLOT_SEPARATOR: Char = '/'
+
+    /**
+     * Weak identity reference to a variant.
+     *
+     * The weak reference points directly at the variant, so the GC can reclaim it at any time
+     * (combat end, refit churn). `hashCode` is frozen at construction so keys stay stable in a
+     * HashMap even after the referent is cleared, and identity is used rather than equals/hashCode
+     * so identical sibling modules never collapse into one key.
+     */
+    private class WeakVariantRef(value: ShipVariantAPI) : WeakReference<ShipVariantAPI>(value) {
+        val identityHash: Int = System.identityHashCode(value)
+
+        /**
+         * Compares by current referent identity.
+         *
+         * Returns false when this side has been cleared: a collected key must never match a live
+         * one, so stale entries can only be dropped by pruning, not by accidental key collision.
+         */
+        fun isSameAs(other: WeakVariantRef): Boolean {
+            val mine = get() ?: return false
+            return mine === other.get()
+        }
+    }
+
+    /** Pair of (ship root, target variant) weakly held by identity. Values are only Strings/Optionals. */
+    private class VariantPathKey(root: ShipVariantAPI, target: ShipVariantAPI) {
+        val rootRef = WeakVariantRef(root)
+        val targetRef = WeakVariantRef(target)
+        private val keyHash: Int = 31 * rootRef.identityHash + targetRef.identityHash
+
+        override fun hashCode(): Int = keyHash
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is VariantPathKey) return false
+            return rootRef.isSameAs(other.rootRef) && targetRef.isSameAs(other.targetRef)
+        }
+    }
+
+    // Stored as String? (null = unplaceable) with containsKey for hit detection: Optional is an
+    // inline class over a nullable Any?, so Optional.empty() would erase to null and be
+    // indistinguishable from a cache miss if stored directly.
+    private val instancePathCache = HashMap<VariantPathKey, String?>()
+    private val graphRootPathCache = HashMap<VariantPathKey, String?>()
+    private var accessCounter = 0L
+
+    /** Amortized cleanup of key shells whose referents the GC has already reclaimed. */
+    private const val PRUNE_INTERVAL = 512L
+
+    /**
+     * Drops all memoized slot paths. Needed only at lifecycle boundaries (application/game load);
+     * normal cleanup is handled by weak references plus periodic pruning.
+     */
+    @JvmStatic
+    fun clearCache() {
+        synchronized(instancePathCache) { instancePathCache.clear() }
+        synchronized(graphRootPathCache) { graphRootPathCache.clear() }
+    }
+
+    /**
+     * Periodically prunes both caches on the lookup path.
+     *
+     * Per-frame reads call these caches constantly, so an access-based cadence avoids a dedicated
+     * lifecycle hook while keeping GC-cleared key shells from accumulating without bound.
+     */
+    private fun pruneIfNeeded() {
+        if (++accessCounter % PRUNE_INTERVAL != 0L) return
+        prune(instancePathCache)
+        prune(graphRootPathCache)
+    }
+
+    /**
+     * Removes entries whose root or target variant has been garbage-collected.
+     *
+     * The HashMap keeps the key shell reachable, but the weak referents inside it do not; once a
+     * referent is cleared the entry is unrecoverable and only wastes map space.
+     */
+    private fun prune(cache: HashMap<VariantPathKey, String?>) {
+        synchronized(cache) {
+            val iter = cache.entries.iterator()
+            while (iter.hasNext()) {
+                val key = iter.next().key
+                if (key.rootRef.get() == null || key.targetRef.get() == null) {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns a cached slot path for a (root, target) pair, or null when the pair was not seen.
+     *
+     * `null` return means cache miss; a present `Optional` means a cached hit (empty = known
+     * unplaceable). This preserves negative results without colliding with the cache-miss signal.
+     */
+    private fun cachedPath(
+        cache: HashMap<VariantPathKey, String?>,
+        root: ShipVariantAPI,
+        target: ShipVariantAPI
+    ): Optional<String>? {
+        pruneIfNeeded()
+        return synchronized(cache) {
+            val key = VariantPathKey(root, target)
+            if (cache.containsKey(key)) Optional.ofNullable(cache[key]) else null
+        }
+    }
+
+    /**
+     * Stores a resolved slot path for a (root, target) pair.
+     *
+     * Empty paths are stored as `null` so unplaceable results are memoized as first-class hits;
+     * the Optional wrapper is only the caller-facing form, not the storage form.
+     */
+    private fun rememberPath(
+        cache: HashMap<VariantPathKey, String?>,
+        root: ShipVariantAPI,
+        target: ShipVariantAPI,
+        path: Optional<String>
+    ) {
+        synchronized(cache) { cache[VariantPathKey(root, target)] = path.orElse(null) }
+    }
 
     /**
      * Builds a child path from its parent path.
@@ -97,18 +219,26 @@ object ModuleSlotPathsUtils {
     }
 
     /**
-     * Finds where a variant instance sits in a tree.
+     * Finds where a variant instance sits in a tree, memoized by (shipRoot, target) identity.
+     *
+     * Slot paths rarely change for a given pair of objects, while per-frame readers call this
+     * repeatedly (combat/campaign hullmod callbacks). Weak keys keep the memo bounded to live
+     * object graphs; a refit/fixVariant replacement produces a new root instance and thus a new
+     * key, so no stale path survives a refit.
      *
      * Identity is used only for this lookup and never stored: two equal modules may still be
      * different slots, while a shared stock object can appear in several slots and then has one
      * physical set of tags.
      */
     fun findInstanceSlotPath(shipRoot: ShipVariantAPI, target: ShipVariantAPI): Optional<String> {
-        return if (shipRoot === target) {
+        cachedPath(instancePathCache, shipRoot, target)?.let { return Optional.of(it) }
+        val path = if (shipRoot === target) {
             Optional.of(ROOT_SLOT_PATH)
         } else {
             findInstanceSlotPathBelow(shipRoot, ROOT_SLOT_PATH, target)
         }
+        rememberPath(instancePathCache, shipRoot, target, path)
+        return path
     }
 
     /**
@@ -214,17 +344,66 @@ object ModuleSlotPathsUtils {
      * Finds the only variant carrying a hull id.
      *
      * Refusing ambiguous ids is the point: choosing the first identical module is the original
-     * cross-module clobber bug.
+     * cross-module clobber bug. Exact matches take precedence over fuzzy ones, and each pass
+     * counts and locates in a single tree walk so "first match" can never become "best guess".
      */
     fun findOnlyVariantSlotPathWithHullId(shipRoot: ShipVariantAPI, hullVariantId: String): Optional<String> {
-        val exactMatches = countVariantsWithHullId(shipRoot, hullVariantId, false)
-        if (exactMatches == 1) {
-            return findFirstVariantSlotPathWithHullId(shipRoot, ROOT_SLOT_PATH, hullVariantId, false)
+        val exact = UniqueMatch()
+        collectUniqueMatch(shipRoot, ROOT_SLOT_PATH, hullVariantId, false, exact)
+        if (exact.count == 1) {
+            return Optional.of(exact.path!!)
         }
-        if (exactMatches == 0 && countVariantsWithHullId(shipRoot, hullVariantId, true) == 1) {
-            return findFirstVariantSlotPathWithHullId(shipRoot, ROOT_SLOT_PATH, hullVariantId, true)
+        if (exact.count == 0) {
+            val fuzzy = UniqueMatch()
+            collectUniqueMatch(shipRoot, ROOT_SLOT_PATH, hullVariantId, true, fuzzy)
+            if (fuzzy.count == 1) {
+                return Optional.of(fuzzy.path!!)
+            }
         }
         return Optional.empty()
+    }
+
+    /**
+     * Mutable accumulator for a single-pass count-and-locate tree walk.
+     *
+     * Counts matching variants while recording the path only while the match is still unique,
+     * so the caller can prove uniqueness before choosing without allocating paths for ambiguous
+     * matches or re-walking the tree to locate the single match afterwards.
+     */
+    private class UniqueMatch {
+        var count: Int = 0
+        var path: String? = null
+    }
+
+    /**
+     * Counts matching variants and locates the single match in one pass.
+     *
+     * A count pass allocates no paths and lets the caller prove uniqueness before choosing;
+     * splitting it from the find also keeps "first match" from silently becoming "best guess".
+     * The accumulator preserves both guarantees in one tree walk by recording the path only
+     * while [match] has exactly one hit.
+     */
+    private fun collectUniqueMatch(
+        root: ShipVariantAPI,
+        rootSlotPath: String,
+        hullVariantId: String,
+        isFuzzy: Boolean,
+        match: UniqueMatch
+    ) {
+        if (hasHullVariantId(root, hullVariantId, isFuzzy)) {
+            match.count++
+            match.path = if (match.count == 1) rootSlotPath else null
+        }
+        val stationModules: Map<String, String>? = root.stationModules
+        if (stationModules == null) {
+            return
+        }
+        for (slotId in stationModules.keys) {
+            val child: ShipVariantAPI? = root.getModuleVariant(slotId)
+            if (child != null) {
+                collectUniqueMatch(child, childSlotPath(rootSlotPath, slotId), hullVariantId, isFuzzy, match)
+            }
+        }
     }
 
     /**
@@ -246,70 +425,30 @@ object ModuleSlotPathsUtils {
     }
 
     /**
-     * Counts matching variants before locating one.
+     * Places another object graph's root on the ship, memoized by (shipRoot, graphRoot) identity.
      *
-     * A count pass allocates no paths and lets the caller prove uniqueness before choosing.
+     * Writes must compare the same module across graphs; without a safe placement, an id-only
+     * fallback would hit whichever identical sibling happened to be visited first. Weak keys keep
+     * the memo tied to live object graphs so combat/campaign readers pay for the walk at most once
+     * per pair.
      */
-    private fun countVariantsWithHullId(root: ShipVariantAPI, hullVariantId: String, isFuzzy: Boolean): Int {
-        var count = if (hasHullVariantId(root, hullVariantId, isFuzzy)) 1 else 0
-        val stationModules: Map<String, String>? = root.stationModules
-        if (stationModules == null) {
-            return count
-        }
-        for (slotId in stationModules.keys) {
-            val child: ShipVariantAPI? = root.getModuleVariant(slotId)
-            if (child != null) {
-                count += countVariantsWithHullId(child, hullVariantId, isFuzzy)
-            }
-        }
-        return count
-    }
-
-    /**
-     * Locates the single match after uniqueness has been established.
-     *
-     * Splitting this from the count keeps "first match" from silently becoming "best guess".
-     */
-    private fun findFirstVariantSlotPathWithHullId(root: ShipVariantAPI, rootSlotPath: String, hullVariantId: String, isFuzzy: Boolean): Optional<String> {
-        if (hasHullVariantId(root, hullVariantId, isFuzzy)) {
-            return Optional.of(rootSlotPath)
-        }
-        val stationModules: Map<String, String>? = root.stationModules
-        if (stationModules == null) {
-            return Optional.empty()
-        }
-        for (slotId in stationModules.keys) {
-            val child: ShipVariantAPI? = root.getModuleVariant(slotId)
-            if (child != null) {
-                val found = findFirstVariantSlotPathWithHullId(child, childSlotPath(rootSlotPath, slotId), hullVariantId, isFuzzy)
-                if (found.isPresent()) {
-                    return found
+    fun findGraphRootSlotPath(shipRoot: ShipVariantAPI, graphRoot: ShipVariantAPI): Optional<String> {
+        cachedPath(graphRootPathCache, shipRoot, graphRoot)?.let { return Optional.of(it) }
+        val byInstance = findInstanceSlotPath(shipRoot, graphRoot)
+        val path = when {
+            byInstance.isPresent() -> byInstance
+            isCopyOfShip(shipRoot, graphRoot) -> Optional.of(ROOT_SLOT_PATH)
+            else -> {
+                val graphRootId: String? = graphRoot.hullVariantId
+                if (graphRootId != null) {
+                    findOnlyVariantSlotPathWithHullId(shipRoot, graphRootId)
+                } else {
+                    Optional.empty()
                 }
             }
         }
-        return Optional.empty()
-    }
-
-    /**
-     * Places another object graph's root on the ship.
-     *
-     * Writes must compare the same module across graphs; without a safe placement, an id-only
-     * fallback would hit whichever identical sibling happened to be visited first.
-     */
-    fun findGraphRootSlotPath(shipRoot: ShipVariantAPI, graphRoot: ShipVariantAPI): Optional<String> {
-        val byInstance = findInstanceSlotPath(shipRoot, graphRoot)
-        if (byInstance.isPresent()) {
-            return byInstance
-        }
-        if (isCopyOfShip(shipRoot, graphRoot)) {
-            return Optional.of(ROOT_SLOT_PATH)
-        }
-        val graphRootId: String? = graphRoot.hullVariantId
-        return if (graphRootId != null) {
-            findOnlyVariantSlotPathWithHullId(shipRoot, graphRootId)
-        } else {
-            Optional.empty()
-        }
+        rememberPath(graphRootPathCache, shipRoot, graphRoot, path)
+        return path
     }
 
     /**
