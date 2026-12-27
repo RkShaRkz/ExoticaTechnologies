@@ -8,6 +8,9 @@ import com.fs.starfarer.api.impl.campaign.rulecmd.salvage.special.ShipRecoverySp
 import exoticatechnologies.modifications.modules.ModuleLocation
 import exoticatechnologies.modifications.modules.ShipModules
 import exoticatechnologies.modifications.modules.ShipRef
+import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
 
 /**
  * Reads and writes [ShipModifications].
@@ -49,11 +52,47 @@ class ShipModLoader {
         return !ShipModules.locate(variant, member).isModule
     }
 
+    /**
+     * One ship's whole-ship modifications, built for one root member in one [ShipModules.currentGeneration].
+     * Holds no strong reference to a variant (it is the value of a weak map keyed by the root variant).
+     */
+    private class WholeShipCache(member: FleetMemberAPI?, val generation: Long, val builtAt: Long, val mods: List<ShipModifications>) {
+        private val memberRef = member?.let { WeakReference(it) }
+        fun isFor(member: FleetMemberAPI?): Boolean = memberRef?.get() === member && (member != null || memberRef == null)
+    }
+
+    private val wholeShipCache = WeakHashMap<ShipVariantAPI, WholeShipCache>()
+
+    /**
+     * Every node's modifications, cached per root variant. Every [ShipAPI] of a module ship (and every stats pass)
+     * asks for the same list each frame, so it is built once and reused while nothing changed: our own writes bump
+     * [ShipModules.currentGeneration]; changes the game makes behind our back (a module slot getting a new
+     * instance when the refit screen closes) are picked up by rebuilding at most every [WHOLE_SHIP_TTL_NANOS].
+     */
     private fun wholeShip(ship: ShipRef): List<ShipModifications> {
+        val member = ship.rootMember
+        val generation = ShipModules.currentGeneration
+        val now = System.nanoTime()
+        wholeShipCache[ship.rootVariant]?.let { cached ->
+            if (cached.generation == generation && now - cached.builtAt < WHOLE_SHIP_TTL_NANOS && cached.isFor(member)) {
+                return cached.mods
+            }
+        }
+        val mods = Collections.unmodifiableList(buildWholeShip(ship))
+        wholeShipCache[ship.rootVariant] = WholeShipCache(member, generation, now, mods)
+        return mods
+    }
+
+    /**
+     * Walks the tree once. Each node's slot path is already known here, so a node is never located again: the
+     * member-keyed providers only answer for the root (path []), never for a module that carries no tag.
+     */
+    private fun buildWholeShip(ship: ShipRef): List<ShipModifications> {
         val result = ArrayList<ShipModifications>(4)
         val member = ship.rootMember
         for (node in ShipModules.nodesOf(ship.rootVariant)) {
-            val mods = if (member != null) getData(member, node.variant) else tagProvider.getFromVariant(node.variant)
+            val mods = tagProvider.getFromVariant(node.variant)
+                ?: if (member != null && node.path.isEmpty()) rootOnlyProviders.firstNotNullOfOrNull { it.get(member, node.variant) } else null
             mods?.let { result.add(it) }
         }
         return result
@@ -61,6 +100,9 @@ class ShipModLoader {
 
     companion object {
         private val inst = ShipModLoader()
+
+        /** How long a whole-ship modifications list is reused when nothing this mod tracks has changed. */
+        private const val WHOLE_SHIP_TTL_NANOS = 100_000_000L
 
         /** The modifications stored on [variant] (a ship root or one module), or null when it has none. */
         @JvmStatic

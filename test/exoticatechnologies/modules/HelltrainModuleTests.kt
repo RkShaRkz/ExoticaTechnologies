@@ -2,6 +2,7 @@ package exoticatechnologies.modules
 
 import com.fs.starfarer.api.combat.ShipVariantAPI
 import com.fs.starfarer.api.fleet.FleetMemberAPI
+import com.fs.starfarer.api.loading.VariantSource
 import exoticatechnologies.hullmods.ExoticaHullmodSync
 import exoticatechnologies.hullmods.ExoticaTechHM
 import exoticatechnologies.modifications.ShipModLoader
@@ -198,6 +199,160 @@ class HelltrainModuleTests {
 
         for (node in allNodes(shipA.variant)) assertNull(VariantTagProvider.getInstance().getFromVariant(node))
         assertTrue(hasUpgrade(segment(shipB, "SEGMENT1")))
+    }
+
+    /** Opens the refit screen on [member], as RefitButtonAdder sees it. Returns the display's working copy. */
+    private fun openRefit(member: FleetMemberAPI): ShipVariantAPI {
+        val working = Helltrain.refitCopy(member.variant)
+        refit.rootMember = member
+        refit.rootVariant = working
+        refit.displayedMember = member
+        refit.displayedVariant = working
+        return working
+    }
+
+    /** Closing the panel: the display's copy is saved over the displayed member's variant. */
+    private fun saveRefit() {
+        refit.displayedVariant!!.source = VariantSource.REFIT
+        FakeMember.of(refit.displayedMember!!).variant = refit.displayedVariant!!.clone()
+    }
+
+    @Test
+    fun the_first_refit_write_on_an_untouched_ship_survives_the_save() {
+        val stock = Helltrain.sharedStockSegment()
+        val sharedRoot = Helltrain.untouchedTree(stock)
+        val shipC = FakeMember.create(sharedRoot, "ISS Charlie")
+        roots.add(shipC to shipC.variant)
+        val working = openRefit(shipC)
+        assertTrue("the display's copy of a stock ship says it is stock", working.isStockVariant)
+
+        ShipModLoader.set(shipC, working, withUpgrade())
+        ExoticaHullmodSync.sync(shipC, working)
+        assertTrue("the display's copy was left out", hasUpgrade(working))
+        saveRefit()
+
+        assertTrue(hasUpgrade(shipC.variant))
+        for (node in allNodes(shipC.variant)) assertTrue("$node", node.hasHullMod(ExoticaTechHM.HULLMOD_ID))
+        for (shared in listOf(sharedRoot, stock)) {
+            assertTrue("shared stock variant was written", shared.isStockVariant && shared.tags.isEmpty())
+            assertFalse(shared.hasHullMod(ExoticaTechHM.HULLMOD_ID))
+        }
+    }
+
+    @Test
+    fun the_first_refit_write_on_an_untouched_single_hull_ship_survives_the_save() {
+        val sharedRoot = FakeVariant.create("wolf", "wolf_Assault", VariantSource.STOCK)
+        val wolf = FakeMember.create(sharedRoot, "ISS Wolf")
+        roots.add(wolf to wolf.variant)
+        val working = openRefit(wolf)
+
+        ShipModLoader.set(wolf, working, withUpgrade())
+        ExoticaHullmodSync.sync(wolf, working)
+        saveRefit()
+
+        assertTrue(hasUpgrade(wolf.variant))
+        assertTrue(wolf.variant.hasHullMod(ExoticaTechHM.HULLMOD_ID))
+        assertTrue(sharedRoot.isStockVariant && sharedRoot.tags.isEmpty())
+    }
+
+    @Test
+    fun a_segment_tab_of_an_untouched_ship_can_be_written() {
+        val stock = Helltrain.sharedStockSegment()
+        val shipC = FakeMember.create(Helltrain.untouchedTree(stock), "ISS Charlie")
+        roots.add(shipC to shipC.variant)
+        openRefit(shipC)
+        // What RefitButtonAdder does when it first sees the ship.
+        ShipModules.makeWritable(ShipModules.shipOf(shipC.variant, shipC))
+        // Selecting a segment gives its member the instance in the ROOT MEMBER's tree, not the display's.
+        val inTree = segment(shipC, "SEGMENT4")
+        assertFalse("the segment is still the shared stock instance", inTree.isStockVariant)
+        val moduleMember = FakeMember.create(inTree, null)
+        val display = inTree.clone()
+        refit.displayedMember = moduleMember
+        refit.displayedVariant = display
+
+        ShipModLoader.set(moduleMember, display, withUpgrade())
+        ExoticaHullmodSync.sync(moduleMember, display)
+        saveRefit()
+        shipC.variant.setModuleVariant("SEGMENT4", moduleMember.variant)
+
+        assertTrue(hasUpgrade(segment(shipC, "SEGMENT4")))
+        for (slot in Helltrain.SLOTS - "SEGMENT4") assertFalse(slot, hasUpgrade(segment(shipC, slot)))
+        for (node in allNodes(shipC.variant)) assertTrue("$node", node.hasHullMod(ExoticaTechHM.HULLMOD_ID))
+        assertTrue(stock.tags.isEmpty())
+    }
+
+    @Test
+    fun a_segment_put_into_a_registered_tree_is_found_there() {
+        // Not in any fleet: no scan can help, only the ship the caller names.
+        val shipC = FakeMember.create(Helltrain.fixedTree(), "ISS Charlie")
+        ShipModules.makeWritable(ShipModules.shipOf(shipC.variant, shipC))
+        shipC.variant.setModuleVariant("SEGMENT3", segment(shipC, "SEGMENT3").clone())
+        assertEquals(listOf("SEGMENT3"), ShipModules.locate(segment(shipC, "SEGMENT3"), shipC).path)
+
+        shipC.variant.setModuleVariant("SEGMENT2", segment(shipC, "SEGMENT2").clone())
+        ShipModules.makeWritable(ShipModules.shipOf(shipC.variant, shipC))
+        assertEquals(listOf("SEGMENT2"), ShipModules.locate(segment(shipC, "SEGMENT2")).path)
+    }
+
+    @Test
+    fun a_segment_seen_before_its_ship_moves_into_the_ship_later() {
+        var now = 10_000L
+        ShipModules.testsOnly_setClock { now }
+        try {
+            val shipC = FakeMember.create(Helltrain.fixedTree(), "ISS Charlie")
+            val inTree = segment(shipC, "SEGMENT1")
+            val temp = FakeMember.create(inTree, "temp")
+            // The ship is not listed yet: the segment can only stand for itself.
+            assertFalse(ShipModules.locate(inTree, temp).isModule)
+
+            roots.add(shipC to shipC.variant)
+            now += 2_000L
+            val location = ShipModules.locate(inTree, temp)
+            assertEquals(listOf("SEGMENT1"), location.path)
+            assertSame(shipC, location.ship.rootMember)
+        } finally {
+            ShipModules.testsOnly_setClock { System.currentTimeMillis() }
+        }
+    }
+
+    @Test
+    fun an_unplaceable_variant_scans_at_most_once_per_window() {
+        var now = 10_000L
+        var scans = 0
+        ShipModules.testsOnly_setClock { now }
+        ShipModules.rootSource = ShipModules.RootSource { scans++; roots.toList() }
+        try {
+            val stranger = FakeVariant.create("stranger", "stranger_variant")
+            val member = FakeMember.create(stranger, "ISS Stranger")
+            repeat(50) { ShipModules.locate(stranger); ShipModules.locate(stranger, member) }
+            assertEquals("the first miss scans, repeats wait", 1, scans)
+            now += 1_001L
+            repeat(50) { ShipModules.locate(stranger, member) }
+            assertEquals(2, scans)
+        } finally {
+            ShipModules.testsOnly_setClock { System.currentTimeMillis() }
+        }
+    }
+
+    @Test
+    fun removing_modifications_a_ship_does_not_have_invalidates_nothing() {
+        ShipModLoader.removeWholeShip(shipA)
+        val generation = ShipModules.currentGeneration
+
+        ShipModLoader.removeWholeShip(shipA)
+
+        assertEquals(generation, ShipModules.currentGeneration)
+    }
+
+    @Test
+    fun whole_ship_mods_are_reused_until_something_is_written() {
+        val first = ShipModLoader.getWholeShipMods(shipA, shipA.variant)
+        assertSame(first, ShipModLoader.getWholeShipMods(shipA, segment(shipA, "SEGMENT2")))
+
+        ShipModLoader.set(shipA, segment(shipA, "SEGMENT2"), withUpgrade())
+
+        assertFalse(ShipModLoader.getWholeShipMods(shipA, shipA.variant).isActuallyEmpty())
     }
 
     @Test

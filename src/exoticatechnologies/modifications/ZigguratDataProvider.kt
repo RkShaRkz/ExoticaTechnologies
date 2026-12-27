@@ -27,7 +27,7 @@ class ZigguratDataProvider: VariantTagProvider() {
     }
 
     override fun get(member: FleetMemberAPI, variant: ShipVariantAPI): ShipModifications? {
-        return if (member.hullId.contains("ziggurat")) getZigguratMods() else null
+        return if (member.hullId.contains("ziggurat") && PersistentDataProvider.hasLiveGame()) getZigguratMods() else null
     }
 
     override fun set(member: FleetMemberAPI, variant: ShipVariantAPI, mods: ShipModifications) {

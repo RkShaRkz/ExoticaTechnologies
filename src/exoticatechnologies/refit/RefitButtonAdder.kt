@@ -13,6 +13,7 @@ import com.fs.starfarer.api.util.Misc
 import com.fs.starfarer.campaign.CampaignState
 import com.fs.starfarer.loading.specs.HullVariantSpec
 import com.fs.state.AppDriver
+import exoticatechnologies.modifications.modules.ShipModules
 import lunalib.lunaExtensions.addLunaSpriteElement
 import lunalib.lunaUI.elements.LunaSpriteElement
 import org.lazywizard.lazylib.MathUtils
@@ -44,6 +45,23 @@ class RefitButtonAdder : EveryFrameScript {
         private var rootMember: FleetMemberAPI? = null
 
         private var rootVariant: HullVariantSpec? = null
+
+        /** The last root whose tree was checked by [prepareModules]. */
+        private var preparedRoot: FleetMemberAPI? = null
+
+        /**
+         * Gives every module of a newly displayed multi-module ship its own variant. The modules of a ship nobody
+         * modified yet are one shared stock instance, and that is what the refit screen hands to a module's tab: it
+         * does not say which slot was selected, so anything installed there could not be placed.
+         */
+        private fun prepareModules() {
+            val root = rootMember
+            if (root === preparedRoot) return
+            preparedRoot = root
+            val rootMemberVariant = root?.variant ?: return
+            if (rootMemberVariant.stationModules.isEmpty()) return
+            ShipModules.makeWritable(ShipModules.shipOf(rootMemberVariant, root))
+        }
 
         /** Records [newMember]/[newVariant] as the displayed ship root when [newMember] is one (it has a ship name). */
         private fun noteRoot(newMember: FleetMemberAPI?, newVariant: HullVariantSpec?) {
@@ -94,6 +112,7 @@ class RefitButtonAdder : EveryFrameScript {
             variant = null
             rootMember = null
             rootVariant = null
+            preparedRoot = null
             return
         }
 
@@ -135,6 +154,7 @@ class RefitButtonAdder : EveryFrameScript {
                         // A ship root always carries a ship name; the transient station-module members the
                         // refit creates while a module is selected do not. Remember the last displayed root.
                         noteRoot(member, variant)
+                        prepareModules()
 
                         var child4 = child3.getChildrenCopy().find { hasMethodOfName("getColorFor", it) } as UIPanelAPI?
 

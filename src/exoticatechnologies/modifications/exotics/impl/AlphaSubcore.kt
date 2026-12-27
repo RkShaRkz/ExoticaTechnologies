@@ -82,7 +82,7 @@ class AlphaSubcore(key: String, settingsObj: JSONObject) :
         mods: ShipModifications,
         exoticData: ExoticData
     ) {
-        onInstall(member)
+        ensureInstalledFromStats(member, stats)
     }
 
     /**

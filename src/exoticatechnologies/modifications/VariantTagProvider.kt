@@ -44,6 +44,7 @@ open class VariantTagProvider : ShipModLoader.Provider {
     @Synchronized
     fun clearCache() {
         parsed.clear()
+        ShipModules.bumpGeneration()
     }
 
     override fun get(member: FleetMemberAPI, variant: ShipVariantAPI): ShipModifications? = getFromVariant(variant)
@@ -59,8 +60,9 @@ open class VariantTagProvider : ShipModLoader.Provider {
 
     @Synchronized
     private fun writeTag(member: FleetMemberAPI, variant: ShipVariantAPI, tag: String?, mods: ShipModifications?) {
+        var changed = tag != null
         for (target in targetsFor(member, variant, forRemoval = tag == null)) {
-            removeFromTags(target)
+            if (removeFromTags(target)) changed = true
             if (tag != null && mods != null) {
                 target.addTag(tag)
                 parsed[target] = Parsed(tag, mods)
@@ -68,6 +70,8 @@ open class VariantTagProvider : ShipModLoader.Provider {
                 parsed.remove(target)
             }
         }
+        // Whole-ship caches built on the old tags are stale from here on. Clearing a ship that had none changes nothing.
+        if (changed) ShipModules.bumpGeneration()
     }
 
     /**
@@ -93,9 +97,11 @@ open class VariantTagProvider : ShipModLoader.Provider {
 
     private fun findTag(variant: ShipVariantAPI): String? = variant.tags?.firstOrNull { it.startsWith(EXOTICA_INDICATOR) }
 
-    private fun removeFromTags(variant: ShipVariantAPI) {
-        val stale = variant.tags?.filter { it.startsWith(EXOTICA_INDICATOR) } ?: return
+    /** Returns whether there was anything to remove. */
+    private fun removeFromTags(variant: ShipVariantAPI): Boolean {
+        val stale = variant.tags?.filter { it.startsWith(EXOTICA_INDICATOR) } ?: return false
         for (tag in stale) variant.removeTag(tag)
+        return stale.isNotEmpty()
     }
 
     /** The modifications stored on exactly this [variant] instance, or null when it carries none. */

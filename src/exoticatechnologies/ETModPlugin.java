@@ -97,7 +97,7 @@ public class ETModPlugin extends BaseModPlugin {
 
     @Override
     public void beforeGameSave() {
-        CampaignEventListener.Companion.getActiveFleets().clear();
+        CampaignEventListener.clearTrackedFleets();
         removeListeners();
         ETModPlugin.removeHullmodsFromAutoFitGoalVariants();
     }

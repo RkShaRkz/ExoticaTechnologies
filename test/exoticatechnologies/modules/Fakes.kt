@@ -86,8 +86,10 @@ class FakeVariant private constructor(
         "removePermaMod", "removeMod" -> { permaMods.remove(a!![0] as String); null }
         "removeSuppressedMod" -> { suppressed.remove(a!![0] as String); null }
         "getSuppressedMods" -> suppressed
-        "hasHullMod" -> permaMods.contains(a!![0] as String)
-        "getHullMods" -> LinkedHashSet(permaMods)
+        "getPermaMods" -> permaMods
+        // A suppressed hullmod stays in the perma mods but the variant does not have it.
+        "hasHullMod" -> (a!![0] as String).let { it in permaMods && it !in suppressed }
+        "getHullMods" -> LinkedHashSet(permaMods - suppressed)
         "getStatsForOpCosts" -> null
         "clone" -> cloneVariant()
         "hashCode" -> System.identityHashCode(p)
@@ -114,11 +116,19 @@ class FakeMember private constructor(var variant: ShipVariantAPI, val name: Stri
     val id: String = UUID.randomUUID().toString()
     var statsUpdates = 0
 
+    /**
+     * Runs inside `updateStats()`, the way the game runs every hullmod's `applyEffectsBeforeShipCreation` inside
+     * `FleetMember.updateStats` (0.98a-RC8). Lets a test re-enter stats-pass code from a stats update.
+     */
+    var onUpdateStats: (() -> Unit)? = null
+
     companion object {
         fun create(variant: ShipVariantAPI, name: String? = "ISS Test"): FleetMemberAPI =
             Proxy.newProxyInstance(
                 FakeMember::class.java.classLoader, arrayOf(FleetMemberAPI::class.java), FakeMember(variant, name)
             ) as FleetMemberAPI
+
+        fun of(member: FleetMemberAPI): FakeMember = Proxy.getInvocationHandler(member) as FakeMember
     }
 
     override fun invoke(p: Any, m: Method, a: Array<out Any?>?): Any? = when (m.name) {
@@ -129,8 +139,10 @@ class FakeMember private constructor(var variant: ShipVariantAPI, val name: Stri
         "getHullId" -> FakeVariant.of(variant).hullId
         "isFighterWing" -> false
         "getStats" -> null
-        "updateStats" -> { statsUpdates++; null }
+        "updateStats" -> { statsUpdates++; onUpdateStats?.invoke(); null }
         "getFleetData" -> null
+        // Not the player's (Misc.OWNER_PLAYER is 0): the exotic limit then falls back to ETModSettings.MAX_EXOTICS.
+        "getOwner" -> 1
         "hashCode" -> System.identityHashCode(p)
         "equals" -> p === a?.get(0)
         "toString" -> "FakeMember($name/$id)"
@@ -164,7 +176,42 @@ object Helltrain {
         return root
     }
 
+    /** A ship nobody modified yet: the root is stock too, as `createFleetMember` leaves it. */
+    fun untouchedTree(sharedStockSegment: ShipVariantAPI): ShipVariantAPI =
+        unfixedTree(sharedStockSegment).also { it.source = VariantSource.STOCK }
+
+    /**
+     * The refit display's working copy of [root] (`ShipDisplay.setFleetMember`, 0.98a-RC8): a clone that keeps the
+     * original's source, with stock modules replaced by private clones.
+     */
+    fun refitCopy(root: ShipVariantAPI): ShipVariantAPI {
+        val copy = root.clone()
+        for (slot in copy.stationModules.keys.toList()) {
+            val child = copy.getModuleVariant(slot)
+            if (child.isStockVariant) copy.setModuleVariant(slot, child.clone().also { it.source = VariantSource.REFIT })
+        }
+        return copy
+    }
+
     fun sharedStockSegment(): ShipVariantAPI = FakeVariant.create(SEGMENT_HULL, SEGMENT_ID, VariantSource.STOCK)
+}
+
+/** Stats of one node: the variant, the member the game created them for, and no combat entity. */
+object FakeStats {
+    fun create(variant: ShipVariantAPI, member: FleetMemberAPI?): com.fs.starfarer.api.combat.MutableShipStatsAPI =
+        Proxy.newProxyInstance(
+            FakeStats::class.java.classLoader, arrayOf(com.fs.starfarer.api.combat.MutableShipStatsAPI::class.java)
+        ) { p, m, a ->
+            when (m.name) {
+                "getVariant" -> variant
+                "getFleetMember" -> member
+                "getEntity" -> null
+                "hashCode" -> System.identityHashCode(p)
+                "equals" -> p === a?.get(0)
+                "toString" -> "FakeStats(${variant.hullVariantId})"
+                else -> throw UnsupportedOperationException("FakeStats.${m.name}")
+            }
+        } as com.fs.starfarer.api.combat.MutableShipStatsAPI
 }
 
 /** A [com.fs.starfarer.api.SettingsAPI] that answers every call with a neutral default, enough for `Misc`'s static init. */

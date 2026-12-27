@@ -21,6 +21,8 @@ import exoticatechnologies.modifications.upgrades.UpgradesHandler;
 import exoticatechnologies.util.FleetMemberUtils;
 
 import java.awt.*;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -69,6 +71,8 @@ public class ExoticaTechHM extends BaseHullMod {
         v.removePermaMod(HULLMOD_ID);
         v.removeMod(HULLMOD_ID);
         v.removeSuppressedMod(HULLMOD_ID);
+        // Install verdicts cached on the old hullmods (HullmodExotic) are stale.
+        ShipModules.bumpGeneration();
     }
 
     @Override
@@ -157,9 +161,84 @@ public class ExoticaTechHM extends BaseHullMod {
             return null;
         }
 
+        /** The exotics some node of the ship has, in list order, and the node that owns each. */
+        List<Owned<Exotic>> presentExotics() {
+            List<Owned<Exotic>> out = new ArrayList<>();
+            for (Exotic exotic : ExoticsHandler.INSTANCE.getEXOTIC_LIST()) {
+                ShipModifications owner = exoticOwner(exotic);
+                if (owner != null) out.add(new Owned<>(exotic, owner));
+            }
+            return out;
+        }
+
+        List<Owned<Upgrade>> presentUpgrades() {
+            List<Owned<Upgrade>> out = new ArrayList<>();
+            for (Upgrade upgrade : UpgradesHandler.UPGRADES_LIST) {
+                ShipModifications owner = upgradeOwner(upgrade);
+                if (owner != null) out.add(new Owned<>(upgrade, owner));
+            }
+            return out;
+        }
+
         boolean owns(ShipModifications owner) {
             return owner == own;
         }
+    }
+
+    private static final class Owned<T> {
+        final T mod;
+        final ShipModifications owner;
+
+        Owned(T mod, ShipModifications owner) {
+            this.mod = mod;
+            this.owner = owner;
+        }
+    }
+
+    /**
+     * What {@link #advanceInCombat} needs for one ship, kept on that ship. It runs for every module every frame and
+     * nothing in here changes between two frames unless Exotica data does.
+     */
+    private static final class CombatContext {
+        final NodeContext node;
+        final ShipVariantAPI variant;
+        final ShipAPI parent;
+        final long generation;
+        final long builtAt;
+        final List<Owned<Exotic>> exotics;
+        final List<Owned<Upgrade>> upgrades;
+
+        CombatContext(NodeContext node, ShipAPI ship, long generation, long builtAt) {
+            this.node = node;
+            this.variant = ship.getVariant();
+            this.parent = ship.getParentStation();
+            this.generation = generation;
+            this.builtAt = builtAt;
+            boolean nothing = node == null || node.isEmpty();
+            this.exotics = nothing ? Collections.<Owned<Exotic>>emptyList() : node.presentExotics();
+            this.upgrades = nothing ? Collections.<Owned<Upgrade>>emptyList() : node.presentUpgrades();
+        }
+    }
+
+    private static final String COMBAT_CONTEXT_KEY = "exoticatech_combatContext";
+
+    /** How long a combat context is reused while no Exotica data changed. */
+    private static final long COMBAT_CONTEXT_TTL_NANOS = 100_000_000L;
+
+    private static CombatContext combatContextFor(ShipAPI ship) {
+        long generation = ShipModules.getCurrentGeneration();
+        long now = System.nanoTime();
+        Object kept = ship.getCustomData().get(COMBAT_CONTEXT_KEY);
+        if (kept instanceof CombatContext) {
+            CombatContext context = (CombatContext) kept;
+            if (context.generation == generation && now - context.builtAt < COMBAT_CONTEXT_TTL_NANOS
+                    && context.variant == ship.getVariant() && context.parent == ship.getParentStation()) {
+                return context;
+            }
+        }
+        CombatContext context = new CombatContext(contextFor(ship), ship, generation, now);
+        ship.setCustomData(COMBAT_CONTEXT_KEY, context);
+        return context;
     }
 
     private static NodeContext contextFor(MutableShipStatsAPI stats) {
@@ -282,19 +361,21 @@ public class ExoticaTechHM extends BaseHullMod {
 
     @Override
     public void advanceInCombat(ShipAPI ship, float amount) {
-        NodeContext ctx = contextFor(ship);
-        if (ctx == null || ctx.isEmpty()) return;
+        CombatContext combat = combatContextFor(ship);
+        NodeContext ctx = combat.node;
 
-        for (Exotic exotic : ExoticsHandler.INSTANCE.getEXOTIC_LIST()) {
-            ShipModifications owner = ctx.exoticOwner(exotic);
-            if (shouldSkipModification(ship, exotic, ctx.owns(owner), owner != null, ctx.isModule)) continue;
-            exotic.advanceInCombatUnpaused(ship, amount, ctx.member, owner, Objects.requireNonNull(owner.getExoticData(exotic)));
+        for (Owned<Exotic> present : combat.exotics) {
+            if (shouldSkipModification(ship, present.mod, ctx.owns(present.owner), true, ctx.isModule)) continue;
+            ExoticData data = present.owner.getExoticData(present.mod);
+            // Taken out of the list by an effect that ran since the context was built.
+            if (data == null) continue;
+            present.mod.advanceInCombatUnpaused(ship, amount, ctx.member, present.owner, data);
         }
 
-        for (Upgrade upgrade : UpgradesHandler.UPGRADES_LIST) {
-            ShipModifications owner = ctx.upgradeOwner(upgrade);
-            if (shouldSkipModification(ship, upgrade, ctx.owns(owner), owner != null, ctx.isModule)) continue;
-            upgrade.advanceInCombatUnpaused(ship, amount, ctx.member, owner);
+        for (Owned<Upgrade> present : combat.upgrades) {
+            if (!present.owner.hasUpgrade(present.mod)) continue;
+            if (shouldSkipModification(ship, present.mod, ctx.owns(present.owner), true, ctx.isModule)) continue;
+            present.mod.advanceInCombatUnpaused(ship, amount, ctx.member, present.owner);
         }
     }
 

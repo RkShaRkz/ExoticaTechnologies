@@ -5,6 +5,7 @@ import com.fs.starfarer.api.Global
 import com.fs.starfarer.api.combat.ShipAPI
 import com.fs.starfarer.api.combat.ShipVariantAPI
 import com.fs.starfarer.api.fleet.FleetMemberAPI
+import com.fs.starfarer.api.loading.VariantSource
 import exoticatechnologies.campaign.listeners.CampaignEventListener
 import exoticatechnologies.refit.RefitButtonAdder
 import exoticatechnologies.util.fixVariant
@@ -106,7 +107,20 @@ object ShipModules {
     /** How long a failed placement is remembered before the next scan may retry it. */
     private const val MISS_RETRY_MS = 1000L
 
-    private class Entry(member: FleetMemberAPI?, root: ShipVariantAPI, val path: List<String>, node: ShipVariantAPI) {
+    /** Far enough in the past that `now - lastScanAt` cannot overflow. */
+    private const val NEVER_SCANNED = Long.MIN_VALUE / 2
+
+    /**
+     * [known] is false for a placement that only rests on what a caller handed in: the ship was not in any listed
+     * tree at that moment. It is used, but the next scan window may still find the tree the variant really is in.
+     */
+    private class Entry(
+        member: FleetMemberAPI?,
+        root: ShipVariantAPI,
+        val path: List<String>,
+        node: ShipVariantAPI,
+        val known: Boolean,
+    ) {
         private val memberRef = member?.let { WeakReference(it) }
         private val rootRef = WeakReference(root)
         private val nodeRef = WeakReference(node)
@@ -117,14 +131,53 @@ object ShipModules {
 
     /** Variant -> its place. For a clone the [Entry.node] is the in-tree instance the clone stands for. */
     private val entries = WeakHashMap<ShipVariantAPI, Entry>()
+
+    /**
+     * The subset of [entries] that are clones (key !== [Entry.node]): the refit display's working copy of a module,
+     * a combat module variant placed by slot. Kept apart so [instancesOf] never has to scan every registered node
+     * of every ship.
+     */
+    private val clones = WeakHashMap<ShipVariantAPI, Entry>()
     private val misses = WeakHashMap<ShipVariantAPI, Long>()
     private var clock: () -> Long = { System.currentTimeMillis() }
+
+    /** When [scanKnownRoots] last ran; repeat misses retry only after the next global scan window. */
+    private var lastScanAt = NEVER_SCANNED
+
+    /**
+     * Bumped on every change this mod makes to Exotica data or to a ship's tree (tag writes, stock clones,
+     * [clear]). Caches built on the topology or the tags (whole-ship modifications) are valid only for the
+     * generation they were built in.
+     */
+    @Volatile
+    private var generation = 0L
+
+    @JvmStatic
+    val currentGeneration: Long get() = generation
+
+    @JvmStatic
+    fun bumpGeneration() {
+        generation++
+    }
 
     @JvmStatic
     @Synchronized
     fun clear() {
         entries.clear()
+        clones.clear()
         misses.clear()
+        lastScanAt = NEVER_SCANNED
+        bumpGeneration()
+    }
+
+    private fun put(variant: ShipVariantAPI, entry: Entry) {
+        entries[variant] = entry
+        if (entry.node === variant) clones.remove(variant) else clones[variant] = entry
+    }
+
+    private fun drop(variant: ShipVariantAPI) {
+        entries.remove(variant)
+        clones.remove(variant)
     }
 
     /** For tests: a controllable clock for miss throttling. */
@@ -182,13 +235,21 @@ object ShipModules {
 
     /**
      * Records every node of [root]'s tree as belonging to the ship rooted there. Shared stock nodes are skipped.
-     * A node already registered under another live ship is a shared instance: it is dropped so it can never be
-     * attributed to either ship.
+     * A node already registered inside another live ship's tree is a shared instance: it is dropped so it can never
+     * be attributed to either ship. A node that so far only stood for itself (a module seen before its root) moves
+     * into the tree.
      */
     @JvmStatic
     @Synchronized
-    fun register(member: FleetMemberAPI?, root: ShipVariantAPI) {
+    fun register(member: FleetMemberAPI?, root: ShipVariantAPI) = registerTree(member, root, known = true)
+
+    private fun registerTree(member: FleetMemberAPI?, root: ShipVariantAPI, known: Boolean) {
         if (root.isStockVariant) return
+        val own = validEntry(root)
+        // Already placed as a module of another tree: it is not a ship of its own.
+        if (own != null && own.node === root && own.path.isNotEmpty()) return
+        // Nodes that turn up under a root the scan listed are as well known as the root.
+        val isKnown = known || (own != null && own.node === root && own.known)
         val ship = ShipRef(member, root)
         for (node in nodesOf(root)) {
             val v = node.variant
@@ -196,33 +257,44 @@ object ShipModules {
             val existing = entries[v]
             if (existing != null && existing.node === v) {
                 val existingRoot = existing.root
-                if (existingRoot != null && existingRoot !== root && nodeAt(existingRoot, existing.path) === v) {
+                val standsAlone = existing.path.isEmpty() && node.path.isNotEmpty()
+                if (!standsAlone && existingRoot != null && existingRoot !== root && nodeAt(existingRoot, existing.path) === v) {
                     val other = ShipRef(existing.member, existingRoot)
                     if (!other.isSameShip(ship)) {
                         log.warn("Variant ${v.hullVariantId} is shared by $ship and $other; it will not be attributed to either")
-                        entries.remove(v)
+                        drop(v)
                         misses[v] = Long.MAX_VALUE
                         continue
                     }
                 }
             }
             if (misses[v] == Long.MAX_VALUE) continue
-            entries[v] = Entry(member, root, node.path, v)
+            // Already registered exactly like this: a rescan of a known ship allocates and writes nothing.
+            if (existing != null && existing.node === v && existing.root === root && existing.path == node.path &&
+                (member == null || existing.member === member) && (existing.known || !isKnown)
+            ) continue
+            put(v, Entry(member, root, node.path, v, isKnown))
             misses.remove(v)
         }
     }
 
-    /** Registered, still-valid location of [variant], or null. */
-    private fun lookup(variant: ShipVariantAPI): ModuleLocation? {
+    /** The entry of [variant] while it still names a node of a live tree. A stale one is dropped. */
+    private fun validEntry(variant: ShipVariantAPI): Entry? {
         val entry = entries[variant] ?: return null
         val root = entry.root
         val node = entry.node
         if (root == null || node == null || nodeAt(root, entry.path) !== node) {
-            entries.remove(variant)
+            drop(variant)
             return null
         }
-        return ModuleLocation(ShipRef(entry.member, root), entry.path)
+        return entry
     }
+
+    private fun locationOf(entry: Entry): ModuleLocation? =
+        entry.root?.let { ModuleLocation(ShipRef(entry.member, it), entry.path) }
+
+    /** Registered, still-valid location of [variant], or null. */
+    private fun lookup(variant: ShipVariantAPI): ModuleLocation? = validEntry(variant)?.let { locationOf(it) }
 
     private fun scanKnownRoots() {
         val roots = try {
@@ -231,12 +303,20 @@ object ShipModules {
             log.warn("Could not list ship roots", ex)
             return
         }
-        for ((member, root) in roots) register(member, root)
+        // A root can be listed more than once (a combat ship and its fleet member share the variant). A repeat
+        // without a member adds nothing, so it is not walked again; a repeat with one may still fill in the member.
+        val seen = Collections.newSetFromMap(IdentityHashMap<ShipVariantAPI, Boolean>())
+        fun registerOnce(member: FleetMemberAPI?, root: ShipVariantAPI) {
+            if (root.isStockVariant) return
+            if (!seen.add(root) && member == null) return
+            register(member, root)
+        }
+        for ((member, root) in roots) registerOnce(member, root)
         // The ship on the refit screen: its member's tree and the display's working copy of it.
         val view = refitView
         view.rootMember?.let { member ->
-            member.variant?.let { register(member, it) }
-            view.rootVariant?.let { register(member, it) }
+            member.variant?.let { registerOnce(member, it) }
+            view.rootVariant?.let { registerOnce(member, it) }
         }
     }
 
@@ -254,16 +334,26 @@ object ShipModules {
     @JvmOverloads
     @Synchronized
     fun locate(variant: ShipVariantAPI, hint: FleetMemberAPI? = null): ModuleLocation {
-        find(variant)?.let { return withMember(it, hint) }
-
         val hintVariant = hint?.variant
+        find(variant)?.let { found ->
+            if (!found.isModule && hintVariant != null && hintVariant !== variant) {
+                placeUnderHint(variant, hint)?.let { return it }
+                // A copy placed by an earlier hint that nothing confirmed: place it again through the hint.
+                val entry = entries[variant]
+                if (entry != null && entry.node !== variant && !entry.known) return@let
+            }
+            return withMember(found, hint)
+        }
+        placeUnderHint(variant, hint)?.let { return it }
+
         if (hintVariant != null && hintVariant !== variant) {
             val hinted = find(hintVariant)
             val inTree = hinted?.let { nodeAt(it.ship.rootVariant, it.path) }
             // The variant stands for the hint's node only when it is a copy of the same hull.
             if (hinted != null && inTree != null && sameHull(inTree, variant)) {
                 if (!variant.isStockVariant) {
-                    entries[variant] = Entry(hinted.ship.rootMember, hinted.ship.rootVariant, hinted.path, inTree)
+                    val known = entries[hintVariant]?.known ?: false
+                    put(variant, Entry(hinted.ship.rootMember, hinted.ship.rootVariant, hinted.path, inTree, known))
                     misses.remove(variant)
                 }
                 return hinted
@@ -271,12 +361,25 @@ object ShipModules {
         }
 
         // Not inside any known tree. A root by structure, or the hint's own variant, is registered as a ship root.
-        val member =if (hint != null && hintVariant != null && sameHull(hintVariant, variant)) hint else null
+        val member = if (hint != null && hintVariant != null && sameHull(hintVariant, variant)) hint else null
         if (!variant.isStockVariant && (variant.stationModules.isNotEmpty() || (hint != null && hintVariant === variant))) {
-            register(member, variant)
+            registerTree(member, variant, known = false)
             lookup(variant)?.let { return withMember(it, hint) }
         }
         return ModuleLocation(ShipRef(member, variant), emptyList())
+    }
+
+    /**
+     * Places [variant] by looking into the tree [hint] holds: the instance is in there, but was put into its slot
+     * after the tree was registered (the refit screen saving a module, for example). Null when it is not in there.
+     */
+    private fun placeUnderHint(variant: ShipVariantAPI, hint: FleetMemberAPI?): ModuleLocation? {
+        val hintVariant = hint?.variant ?: return null
+        if (hintVariant === variant || variant.isStockVariant || hintVariant.isStockVariant) return null
+        if (hintVariant.stationModules.isEmpty() || pathOf(hintVariant, variant) == null) return null
+        val ship = find(hintVariant)?.ship ?: ShipRef(hint, hintVariant)
+        registerTree(ship.rootMember, ship.rootVariant, known = false)
+        return lookup(variant)?.takeIf { it.isModule }
     }
 
     private fun sameHull(a: ShipVariantAPI, b: ShipVariantAPI): Boolean {
@@ -286,23 +389,37 @@ object ShipModules {
         return specA.hullId == specB.hullId || specA.baseHullId == specB.baseHullId
     }
 
-    /** Registered location of [variant], scanning the known roots first when it is not registered yet (throttled). */
+    /**
+     * Registered location of [variant], scanning the known roots first when it is not registered yet.
+     *
+     * A shared stock variant is never registered ([register] skips it), so it never scans. A variant seen for the
+     * first time scans right away; one that missed before retries only once both its own and the global scan
+     * window have passed, so repeat misses cost at most one scan per [MISS_RETRY_MS] in total. A placement that is
+     * not [Entry.known] is returned, but retried on the same schedule.
+     */
     private fun find(variant: ShipVariantAPI): ModuleLocation? {
-        lookup(variant)?.let { return it }
+        val entry = validEntry(variant)
+        if (entry != null && entry.known) return locationOf(entry)
+        if (variant.isStockVariant) return null
+        val provisional = entry?.let { locationOf(it) }
         val lastMiss = misses[variant]
-        if (lastMiss == Long.MAX_VALUE) return null
-        if (lastMiss != null && clock() - lastMiss < MISS_RETRY_MS) return null
+        if (lastMiss == Long.MAX_VALUE) return provisional
+        val now = clock()
+        if (lastMiss != null || provisional != null) {
+            if (now - (lastMiss ?: NEVER_SCANNED) < MISS_RETRY_MS || now - lastScanAt < MISS_RETRY_MS) return provisional
+        }
         scanKnownRoots()
-        lookup(variant)?.let { return it }
-        if (misses[variant] != Long.MAX_VALUE) misses[variant] = clock()
-        return null
+        lastScanAt = now
+        val found = validEntry(variant)
+        if (found?.known != true && misses[variant] != Long.MAX_VALUE) misses[variant] = now
+        return found?.let { locationOf(it) }
     }
 
     /** Fills in the root member from [hint] when the registered ship has none and the hint is the root itself. */
     private fun withMember(location: ModuleLocation, hint: FleetMemberAPI?): ModuleLocation {
         if (location.ship.rootMember != null || hint == null || location.isModule) return location
         if (hint.variant !== location.ship.rootVariant) return location
-        register(hint, location.ship.rootVariant)
+        registerTree(hint, location.ship.rootVariant, known = false)
         return ModuleLocation(ShipRef(hint, location.ship.rootVariant), location.path)
     }
 
@@ -332,7 +449,7 @@ object ShipModules {
         val path = parentLocation.path + slot
         val inTree = nodeAt(parentLocation.ship.rootVariant, path) ?: return location
         if (!ship.variant.isStockVariant) {
-            entries[ship.variant] = Entry(parentLocation.ship.rootMember, parentLocation.ship.rootVariant, path, inTree)
+            put(ship.variant, Entry(parentLocation.ship.rootMember, parentLocation.ship.rootVariant, path, inTree, known = true))
         }
         return ModuleLocation(parentLocation.ship, path)
     }
@@ -378,8 +495,8 @@ object ShipModules {
             val displayedLocation = locate(displayed, displayedMember)
             if (displayedLocation.isSameNode(location)) out.add(displayed)
         }
-        for ((variant, entry) in entries.entries.toList()) {
-            if (out.contains(variant) || entry.node === variant) continue
+        for ((variant, entry) in clones.entries.toList()) {
+            if (out.contains(variant)) continue
             val root = entry.root ?: continue
             if (entry.path == location.path && ShipRef(entry.member, root).isSameShip(location.ship)) out.add(variant)
         }
@@ -388,14 +505,17 @@ object ShipModules {
 
     /**
      * Like [instancesOf], but safe to write to: a shared stock node is first replaced by a private clone (the
-     * root member's tree is cloned with [fixVariant]; other trees with [fixModuleVariants]). Nodes that remain
-     * shared are left out.
+     * root member's tree is cloned with [fixVariant]; other trees with [fixModuleVariants]), and the refit
+     * screen's own copy of an untouched ship stops counting as stock ([claimRefitCopy]). Nodes that remain shared
+     * are left out.
      */
     @JvmStatic
     @Synchronized
     fun writableInstancesOf(location: ModuleLocation): List<ShipVariantAPI> {
         makeWritable(location.ship)
-        return instancesOf(location).filter { !it.isStockVariant }
+        val instances = instancesOf(location)
+        for (instance in instances) claimRefitCopy(instance)
+        return instances.filter { !it.isStockVariant }
     }
 
     /**
@@ -407,18 +527,53 @@ object ShipModules {
     fun makeWritable(ship: ShipRef): ShipRef {
         val member = ship.rootMember
         var rootVariant = ship.rootVariant
+        var changed = false
         if (member != null && member.variant != null && hasStockNode(member.variant)) {
             val wasMemberRoot = rootVariant === member.variant
             member.fixVariant()
             if (wasMemberRoot) rootVariant = member.variant
+            changed = true
         }
-        for (root in graphRootsOf(ShipRef(member, rootVariant))) {
+        val copies = graphRootsOf(ShipRef(member, rootVariant))
+        for (root in copies) {
+            if (claimRefitCopy(root)) changed = true
             if (root.isStockVariant || !hasStockNode(root)) continue
             fixModuleVariants(root)
+            changed = true
         }
-        member?.variant?.let { register(member, it) }
-        register(member, rootVariant)
+        if (changed) bumpGeneration()
+        // Also when nothing was cloned: the game may have put a new instance into a slot since the last time.
+        for (root in copies) {
+            if (changed || hasUnplacedNode(root)) registerTree(member, root, known = false)
+        }
         return ShipRef(member, rootVariant)
+    }
+
+    /**
+     * The refit screen edits its own copy of a ship. The copy of a ship nobody modified yet still says it is stock,
+     * although nothing else holds that instance, and saving the refit overwrites the member's variant with it: a
+     * write that leaves it out is lost. Marks such a copy as a refit variant, which is what the game does itself
+     * when it saves. The one shared stock instance is never touched. Returns whether [variant] was changed.
+     */
+    private fun claimRefitCopy(variant: ShipVariantAPI): Boolean {
+        if (!variant.isStockVariant) return false
+        val view = refitView
+        if (variant !== view.rootVariant && variant !== view.displayedVariant) return false
+        if (variant === view.rootMember?.variant || variant === view.displayedMember?.variant) return false
+        if (isSharedSpec(variant)) return false
+        variant.source = VariantSource.REFIT
+        return true
+    }
+
+    /** Whether [variant] is the instance the game's spec store hands out to everyone. */
+    private fun isSharedSpec(variant: ShipVariantAPI): Boolean {
+        val settings = Global.getSettings() ?: return false
+        val id = variant.hullVariantId ?: return false
+        return settings.doesVariantExist(id) && settings.getVariant(id) === variant
+    }
+
+    private fun hasUnplacedNode(root: ShipVariantAPI): Boolean = nodesOf(root).any {
+        !it.variant.isStockVariant && misses[it.variant] != Long.MAX_VALUE && validEntry(it.variant) == null
     }
 
     private fun hasStockNode(root: ShipVariantAPI): Boolean = nodesOf(root).any { it.variant.isStockVariant }
@@ -430,7 +585,7 @@ object ShipModules {
             val fixed = if (child.isStockVariant) {
                 child.clone().also {
                     it.originalVariant = null
-                    it.source = com.fs.starfarer.api.loading.VariantSource.REFIT
+                    it.source = VariantSource.REFIT
                     root.setModuleVariant(slot, it)
                 }
             } else child
