@@ -5,7 +5,7 @@ import com.fs.starfarer.api.fleet.FleetMemberAPI
 import exoticatechnologies.hullmods.ExoticaTechHM
 import exoticatechnologies.modifications.ShipModLoader
 import exoticatechnologies.modifications.ShipModifications
-import exoticatechnologies.modifications.VariantTagProvider
+import exoticatechnologies.modifications.dataproviders.VariantTagProvider
 import exoticatechnologies.modifications.exotics.ExoticData
 import exoticatechnologies.modifications.exotics.ExoticsHandler
 import exoticatechnologies.modifications.exotics.impl.HullmodExotic

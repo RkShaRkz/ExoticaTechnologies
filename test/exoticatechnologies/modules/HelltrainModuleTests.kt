@@ -7,7 +7,7 @@ import exoticatechnologies.hullmods.ExoticaHullmodSync
 import exoticatechnologies.hullmods.ExoticaTechHM
 import exoticatechnologies.modifications.ShipModLoader
 import exoticatechnologies.modifications.ShipModifications
-import exoticatechnologies.modifications.VariantTagProvider
+import exoticatechnologies.modifications.dataproviders.VariantTagProvider
 import exoticatechnologies.modifications.isActuallyEmpty
 import exoticatechnologies.modifications.modules.ModuleLocation
 import exoticatechnologies.modifications.modules.ShipModules

@@ -1,11 +1,10 @@
-package exoticatechnologies.modifications
+package exoticatechnologies.modifications.dataproviders
 
 import com.fs.starfarer.api.combat.ShipVariantAPI
 import com.fs.starfarer.api.fleet.FleetMemberAPI
+import exoticatechnologies.modifications.ShipModifications
 import exoticatechnologies.modifications.modules.ShipModules
 import org.apache.log4j.Logger
-import org.json.JSONException
-import org.json.JSONObject
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.WeakHashMap
@@ -22,7 +21,7 @@ import java.util.WeakHashMap
  * member's variant, the refit screen's working copy, and the display's working clone of a selected module. It is
  * never matched by hullVariantId, which several modules of one ship can share (the Helltrain's five segments).
  */
-open class VariantTagProvider : ShipModLoader.Provider {
+open class VariantTagProvider : AbstractDataProvider() {
     companion object {
         private val logger: Logger = Logger.getLogger(VariantTagProvider::class.java)
 
@@ -116,21 +115,5 @@ open class VariantTagProvider : ShipModLoader.Provider {
         val mods = convertFromJson(tag.substring(EXOTICA_INDICATOR.length))
         parsed[variant] = Parsed(tag, mods)
         return mods
-    }
-
-    fun convertFromJson(json: String): ShipModifications {
-        try {
-            return ShipModifications(JSONObject(json))
-        } catch (ex: JSONException) {
-            throw RuntimeException("Failed to load Exotica modifications object from variant tags.", ex)
-        }
-    }
-
-    fun convertToJson(member: FleetMemberAPI, mods: ShipModifications): String {
-        try {
-            return mods.toJson(member).toString()
-        } catch (ex: JSONException) {
-            throw RuntimeException("Failed to save Exotica object.", ex)
-        }
     }
 }
