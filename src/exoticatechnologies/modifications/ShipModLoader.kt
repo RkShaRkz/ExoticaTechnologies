@@ -8,175 +8,130 @@ import com.fs.starfarer.api.impl.campaign.rulecmd.salvage.special.ShipRecoverySp
 import exoticatechnologies.modifications.dataproviders.PersistentDataProvider
 import exoticatechnologies.modifications.dataproviders.VariantTagProvider
 import exoticatechnologies.modifications.dataproviders.ZigguratDataProvider
-import exoticatechnologies.refit.checkRefitVariant
-import exoticatechnologies.util.FleetMemberUtils
-import exoticatechnologies.util.ModuleVariantHierarchy
-import exoticatechnologies.util.FleetMemberUtils.findMemberFromShip
-import exoticatechnologies.util.combineIntoList
-import exoticatechnologies.util.forEachModuleVariant
+import exoticatechnologies.modifications.modules.ModuleLocation
+import exoticatechnologies.modifications.modules.ShipModules
+import exoticatechnologies.modifications.modules.ShipRef
+import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
 
+/**
+ * Reads and writes [ShipModifications].
+ *
+ * Every variant node (a ship root, or one station module of a multi-module ship) has its own modifications. The
+ * variant tag ([VariantTagProvider]) is the primary store; the two older stores are keyed by fleet member only
+ * and therefore only ever answer for a ship root, never for one of its modules.
+ *
+ * Whole-ship reads ([getWholeShipMods]) collect the modifications of every node of the ship's tree, found by
+ * variant instance through [ShipModules].
+ */
 class ShipModLoader {
-    private var providers: List<Provider> = mutableListOf(
-        VariantTagProvider.getInstance(),
-        ZigguratDataProvider.inst,
-        PersistentDataProvider.inst
-    )
+    private val tagProvider: VariantTagProvider = VariantTagProvider.getInstance()
+    private val rootOnlyProviders: List<Provider> = listOf(ZigguratDataProvider.inst, PersistentDataProvider.inst)
 
-    private fun getData(member: FleetMemberAPI, variant: ShipVariantAPI = member.variant): ShipModifications? {
-        return providers.firstNotNullOfOrNull { it.get(member, variant) }
+    private fun getData(member: FleetMemberAPI, variant: ShipVariantAPI): ShipModifications? {
+        tagProvider.get(member, variant)?.let { return it }
+        if (!isRootOf(member, variant)) return null
+        return rootOnlyProviders.firstNotNullOfOrNull { it.get(member, variant) }
     }
 
     private fun saveData(member: FleetMemberAPI, variant: ShipVariantAPI, mods: ShipModifications) {
-        for (i in providers.indices) {
-            val provider = providers[i]
-            if (!provider.setOnlyIfFirst() || i == 0) {
-                provider.set(member, variant, mods)
-            }
+        tagProvider.set(member, variant, mods)
+        if (!isRootOf(member, variant)) return
+        for (provider in rootOnlyProviders) {
+            if (!provider.setOnlyIfFirst()) provider.set(member, variant, mods)
         }
     }
 
     private fun removeData(member: FleetMemberAPI, variant: ShipVariantAPI) {
-        providers.forEach { it.remove(member, variant) }
+        tagProvider.remove(member, variant)
+        if (!isRootOf(member, variant)) return
+        rootOnlyProviders.forEach { it.remove(member, variant) }
     }
 
-    private fun getAllShipSections(ship: ShipAPI): List<ShipAPI> {
-        // If ship is parent, apply to children
-        if (ship.childModulesCopy.isNotEmpty()) {
-            return combineIntoList(ship.childModulesCopy, ship)
-        }
-
-        // If ship is a submodule, get parent, and apply to all his children
-        if (ship.parentStation != null) {
-            val parent = ship.parentStation
-            return combineIntoList(parent.childModulesCopy, parent)
-        }
-
-        // The last scenario is - it's single module ship, so just return that
-        return listOf(ship)
+    /** Whether [variant] is [member]'s own ship root (as opposed to one of its station modules). */
+    private fun isRootOf(member: FleetMemberAPI, variant: ShipVariantAPI): Boolean {
+        if (variant === member.variant) return !ShipModules.isModule(variant, member)
+        return !ShipModules.locate(variant, member).isModule
     }
 
-    private fun getAllDataForShipAPI(ship: ShipAPI): List<ShipModifications> {
-        // First, grab all ship's sections
-        val allShipSections = getAllShipSections(ship)
-        // Now, map them onto variants
-        val allShipSectionVariants = allShipSections.map { it.variant }
-        val allShipSectionsFMAPIs = allShipSections.map { findMemberFromShip(it) }
+    /**
+     * One ship's whole-ship modifications, built for one root member in one [ShipModules.currentGeneration].
+     * Holds no strong reference to a variant (it is the value of a weak map keyed by the root variant).
+     */
+    private class WholeShipCache(member: FleetMemberAPI?, val generation: Long, val builtAt: Long, val mods: List<ShipModifications>) {
+        private val memberRef = member?.let { WeakReference(it) }
+        fun isFor(member: FleetMemberAPI?): Boolean = memberRef?.get() === member && (member != null || memberRef == null)
+    }
 
-        val allModsList = mutableListOf<ShipModifications>()
-        for (index in allShipSectionVariants.indices) {
-            val variant = allShipSectionVariants[index]
-            val fmapi = allShipSectionsFMAPIs[index]
-            fmapi?.let {member ->
-                val mods = getData(member, variant)
-                mods?.let { shipMods ->
-                    allModsList.add(shipMods)
-                }
+    private val wholeShipCache = WeakHashMap<ShipVariantAPI, WholeShipCache>()
+
+    /**
+     * Every node's modifications, cached per root variant. Every [ShipAPI] of a module ship (and every stats pass)
+     * asks for the same list each frame, so it is built once and reused while nothing changed: our own writes bump
+     * [ShipModules.currentGeneration]; changes the game makes behind our back (a module slot getting a new
+     * instance when the refit screen closes) are picked up by rebuilding at most every [WHOLE_SHIP_TTL_NANOS].
+     */
+    private fun wholeShip(ship: ShipRef): List<ShipModifications> {
+        val member = ship.rootMember
+        val generation = ShipModules.currentGeneration
+        val now = System.nanoTime()
+        wholeShipCache[ship.rootVariant]?.let { cached ->
+            if (cached.generation == generation && now - cached.builtAt < WHOLE_SHIP_TTL_NANOS && cached.isFor(member)) {
+                return cached.mods
             }
         }
-        // Now we have all mods, so return them.
-        return allModsList.toList()
+        val mods = Collections.unmodifiableList(buildWholeShip(ship))
+        wholeShipCache[ship.rootVariant] = WholeShipCache(member, generation, now, mods)
+        return mods
     }
 
-    private fun getAllDataFromStatsAPI(stats: MutableShipStatsAPI): List<ShipModifications> {
-        val allModsList = mutableSetOf<ShipModifications>()
-
-        // Collect the root FM's own mods, THEN walk the variant tree for every module variant
-        // (sibling modules and child-module data live on the child variants themselves).
-        val rootFM = FleetMemberUtils.findMemberForStats(stats) ?: return allModsList.toList()
-        get(rootFM, rootFM.variant)?.let { allModsList.add(it) }
-        collectModuleMods(rootFM, rootFM.variant, allModsList)
-
-        return allModsList.toList()
-    }
-
-    private fun collectModuleMods(member: FleetMemberAPI, variant: ShipVariantAPI, result: MutableSet<ShipModifications>) {
-        for (slotId in variant.stationModules.keys) {
-            val childV = variant.getModuleVariant(slotId) ?: continue
-            val childMods = get(member, childV)
-            childMods?.let {
-                result.add(it)
-            }
-            collectModuleMods(member, childV, result)
-        }
-    }
-
-    private fun getWholeShipModsData(member: FleetMemberAPI, variant: ShipVariantAPI): List<ShipModifications> {
+    /**
+     * Walks the tree once. Each node's slot path is already known here, so a node is never located again: the
+     * member-keyed providers only answer for the root (path []), never for a module that carries no tag.
+     */
+    private fun buildWholeShip(ship: ShipRef): List<ShipModifications> {
         val result = ArrayList<ShipModifications>(4)
-        val seenVariantIds = HashSet<String>(8)
-        val rootVariant = resolveRootVariant(member, variant)
-        collectWholeShipMods(member, rootVariant, result, seenVariantIds)
-        // The REFIT display variant tree is a second object graph carrying the same tags
-        // (refit clones preserve child tags 1:1). Union it in so a read never depends on
-        // which variant instance the engine happened to hand us.
-        val refitVariant = runCatching { member.checkRefitVariant() }.getOrNull()
-        if (refitVariant != null && refitVariant !== rootVariant) {
-            collectWholeShipMods(member, refitVariant, result, seenVariantIds)
+        val member = ship.rootMember
+        for (node in ShipModules.nodesOf(ship.rootVariant)) {
+            val mods = tagProvider.getFromVariant(node.variant)
+                ?: if (member != null && node.path.isEmpty()) rootOnlyProviders.firstNotNullOfOrNull { it.get(member, node.variant) } else null
+            mods?.let { result.add(it) }
         }
         return result
-    }
-
-    // A variant that owns station modules IS the root of its tree. Prefer ship-scoped root first
-    // to avoid cold hierarchy maps for child variants (especially refit clones).
-    private fun resolveRootVariant(member: FleetMemberAPI, variant: ShipVariantAPI): ShipVariantAPI {
-        val shipScopedRoot = FleetMemberUtils.findShipScopedRootVariant(member, variant)
-        if (shipScopedRoot != null) {
-            return shipScopedRoot
-        }
-        if (variant.stationModules.isNotEmpty()) return variant
-        val rootVariantId = ModuleVariantHierarchy.findRootVariantId(variant.hullVariantId) ?: return variant
-        return FleetMemberUtils.findRootVariantByHullId(member, rootVariantId) ?: variant
-    }
-
-    // Recursive stationModules walk. Dedupes by (member id, hullVariantId) so the same logical
-    // variant (stock / REFIT clone / combat clone) is never collected twice — otherwise a single
-    // installation would be iterated multiple times by whole-ship consumers like
-    // advanceInCampaign. The member id scopes the key so identical-root twin ships (whose nodes
-    // share hullVariantIds) can never have the first ship's mods swallowed by the second's walk.
-    // Includes the variant's own ShipModifications.
-    private fun collectWholeShipMods(
-        member: FleetMemberAPI,
-        variant: ShipVariantAPI,
-        result: MutableList<ShipModifications>,
-        seenVariantIds: MutableSet<String>
-    ) {
-        if (!seenVariantIds.add(wholeShipModKey(member, variant))) return
-        get(member, variant)?.let { result.add(it) }
-        // Shared pre-order walk over every station-module descendant (Extensions.kt).
-        // The lambda captures only locals (member, result, seenVariantIds) and is a no-op
-        // append per visited node — stateless, short-lived, nothing allocated per iteration.
-        variant.forEachModuleVariant { childV ->
-            if (seenVariantIds.add(wholeShipModKey(member, childV))) {
-                get(member, childV)?.let { result.add(it) }
-            }
-        }
-    }
-
-    // Deliberately collision-prone-safe composite key: scoping the hullVariantId by the acting
-    // member's stable id costs a couple of string concats per node and guarantees identical-root
-    // twins never dedupe into each other's mods.
-    private fun wholeShipModKey(member: FleetMemberAPI, variant: ShipVariantAPI): String {
-        return member.id + ":" + variant.hullVariantId
     }
 
     companion object {
         private val inst = ShipModLoader()
 
-        @JvmStatic
-        @Synchronized
-        fun get(member: FleetMemberAPI, variant: ShipVariantAPI): ShipModifications? {
-            return inst.getData(member, variant)
-        }
+        /** How long a whole-ship modifications list is reused when nothing this mod tracks has changed. */
+        private const val WHOLE_SHIP_TTL_NANOS = 100_000_000L
 
+        /** The modifications stored on [variant] (a ship root or one module), or null when it has none. */
         @JvmStatic
         @Synchronized
-        fun set(member: FleetMemberAPI, variant: ShipVariantAPI, mods: ShipModifications) {
-            return inst.saveData(member, variant, mods)
-        }
+        fun get(member: FleetMemberAPI, variant: ShipVariantAPI): ShipModifications? = inst.getData(member, variant)
 
+        /** Stores [mods] on [variant] and on the same node of every other copy of its ship's tree. */
         @JvmStatic
         @Synchronized
-        fun remove(member: FleetMemberAPI, variant: ShipVariantAPI) {
-            return inst.removeData(member, variant)
+        fun set(member: FleetMemberAPI, variant: ShipVariantAPI, mods: ShipModifications) = inst.saveData(member, variant, mods)
+
+        /** Removes the modifications of [variant] (one node only). */
+        @JvmStatic
+        @Synchronized
+        fun remove(member: FleetMemberAPI, variant: ShipVariantAPI) = inst.removeData(member, variant)
+
+        /** Removes the modifications of every node of [member]'s ship. */
+        @JvmStatic
+        @Synchronized
+        fun removeWholeShip(member: FleetMemberAPI) {
+            val root = member.variant ?: return
+            val ship = ShipModules.shipOf(root, member)
+            for (node in ShipModules.nodesOf(ship.rootVariant)) {
+                if (node.variant.isStockVariant) continue
+                inst.removeData(member, node.variant)
+            }
         }
 
         @JvmStatic
@@ -201,32 +156,32 @@ class ShipModLoader {
 
         @JvmStatic
         @Synchronized
-        fun getFromVariant(variant: ShipVariantAPI): ShipModifications? {
-            return VariantTagProvider.getInstance().getFromVariant(variant)
-        }
+        fun getFromVariant(variant: ShipVariantAPI): ShipModifications? = VariantTagProvider.getInstance().getFromVariant(variant)
+
+        /** Modifications of every node of [ship]. */
+        @JvmStatic
+        @Synchronized
+        fun getWholeShipMods(ship: ShipRef): List<ShipModifications> = inst.wholeShip(ship)
+
+        /** Modifications of every node of the ship [variant] belongs to ([member] helps place it). */
+        @JvmStatic
+        @Synchronized
+        fun getWholeShipMods(member: FleetMemberAPI?, variant: ShipVariantAPI): List<ShipModifications> =
+            inst.wholeShip(ShipModules.shipOf(variant, member))
+
+        /** Modifications of every node of the ship [location] is in. */
+        @JvmStatic
+        @Synchronized
+        fun getWholeShipMods(location: ModuleLocation): List<ShipModifications> = inst.wholeShip(location.ship)
 
         @JvmStatic
         @Synchronized
-        fun getAllForShipAPI(ship: ShipAPI): List<ShipModifications> {
-            return inst.getAllDataForShipAPI(ship)
-        }
+        fun getAllForShipAPI(ship: ShipAPI): List<ShipModifications> = inst.wholeShip(ShipModules.locate(ship).ship)
 
         @JvmStatic
         @Synchronized
-        fun getAllForStats(stats: MutableShipStatsAPI): List<ShipModifications> {
-            return inst.getAllDataFromStatsAPI(stats).distinct()
-        }
-
-        /**
-         * All ShipModifications present anywhere on the ship's variant tree (root + station module
-         * children), deduped by (member id, hullVariantId). Used by the hullmod install/uninstall
-         * decision and by campaign-layer effects so child-owned modifications are never missed.
-         */
-        @JvmStatic
-        @Synchronized
-        fun getWholeShipMods(member: FleetMemberAPI, variant: ShipVariantAPI): List<ShipModifications> {
-            return inst.getWholeShipModsData(member, variant)
-        }
+        fun getAllForStats(stats: MutableShipStatsAPI): List<ShipModifications> =
+            inst.wholeShip(ShipModules.shipOf(stats.variant, stats.fleetMember))
     }
 
     interface Provider {

@@ -20,7 +20,7 @@ abstract class AbstractDataProvider : ShipModLoader.Provider {
         try {
             return mods.toJson(member).toString()
         } catch (ex: JSONException) {
-            throw RuntimeException("Failed to save Exotica object.")
+            throw RuntimeException("Failed to save Exotica object.", ex)
         }
     }
 }

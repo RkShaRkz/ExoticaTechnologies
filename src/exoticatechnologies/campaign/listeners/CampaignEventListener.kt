@@ -33,7 +33,6 @@ import exoticatechnologies.modifications.ShipModLoader
 import exoticatechnologies.modifications.ShipModifications
 import exoticatechnologies.modifications.exotics.ExoticData
 import exoticatechnologies.util.FireAllKotlin
-import exoticatechnologies.util.FleetMemberUtils
 import exoticatechnologies.util.Utilities
 import exoticatechnologies.util.shouldLog
 import lombok.extern.log4j.Log4j
@@ -58,11 +57,8 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
             allFleets
                 .filterNot { it == Global.getSector().playerFleet }
                 .forEach {
-                    if (activeFleets.contains(it)) {
-                        return
-                    }
                     dlog("Generating modifications for fleet.")
-                    activeFleets.add(it)
+                    trackFleet(it)
                     applyExtraSystemsToFleet(it)
                 }
 
@@ -95,11 +91,12 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
 
         if (interactionTarget is CampaignFleetAPI) {
             dlog("Target fleet is in dialog.")
-            if (activeFleets.contains(interactionTarget)) {
+            // Never generate for the player's own ships.
+            if (interactionTarget == Global.getSector().playerFleet) {
                 return
             }
             dlog("Generating modifications for fleet.")
-            activeFleets.add(interactionTarget)
+            trackFleet(interactionTarget)
             applyExtraSystemsToFleet(interactionTarget)
             val memoryMap = FireAllKotlin.getMemoryMap(dialog)
             if (memoryMap != null) {
@@ -195,10 +192,7 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
         }
         if (Global.getSector().campaignUI.isShowingDialog) {
             dlog("Fleet spawned in dialog.")
-            if (activeFleets.contains(fleet)) {
-                return
-            }
-            activeFleets.add(fleet)
+            trackFleet(fleet)
             applyExtraSystemsToFleet(fleet)
         }
     }
@@ -209,7 +203,7 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
         param: Any?
     ) {
         dlog(String.format("Fleet %s has despawned.", fleet.nameWithFaction))
-        activeFleets.remove(fleet)
+        trackedFleets.remove(fleet)
         removeExtraSystemsFromFleet(fleet)
     }
 
@@ -251,10 +245,9 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
             playerMembers.addAll(playerResult.disabled)
             playerMembers.addAll(playerResult.destroyed)
             for (member in playerMembers) {
-                val mods = ShipModLoader.get(member, member.variant)
-                if (mods != null) {
+                if (ShipModLoader.getWholeShipMods(member, member.variant).isNotEmpty()) {
                     ExoticaTechHM.removeFromFleetMember(member)
-                    ShipModLoader.remove(member, member.variant)
+                    ShipModLoader.removeWholeShip(member)
                 }
             }
         }
@@ -265,17 +258,13 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
     }
 
     override fun runWhilePaused(): Boolean {
-        return FleetMemberUtils.moduleMap.isNotEmpty()
+        return false
     }
 
     override fun advance(v: Float) {
         if (mergeCheck && !Global.getSector().campaignUI.isShowingMenu && Global.getSector().campaignUI.currentInteractionDialog == null) {
             mergeCheck = false
             Utilities.mergeChipsIntoCrate(Global.getSector().playerFleet.cargo)
-        }
-
-        if (Global.getSector().campaignUI.currentCoreTab != CoreUITabId.REFIT) {
-            FleetMemberUtils.moduleMap.clear()
         }
 
         val checkFleets = false
@@ -348,8 +337,19 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
         private val log = Logger.getLogger(CampaignEventListener::class.java)
         private val submarketIdsToCheckForSpecialItems: MutableList<String> =
             mutableListOf(Submarkets.SUBMARKET_BLACK, Submarkets.SUBMARKET_OPEN, Submarkets.GENERIC_MILITARY)
-        val activeFleets: MutableList<CampaignFleetAPI> = ArrayList()
-            get() = ArrayList(field).also { it.add(Global.getSector().playerFleet) }
+        /** NPC fleets the player has met and that are still around. */
+        private val trackedFleets: MutableSet<CampaignFleetAPI> = LinkedHashSet()
+
+        /** A copy of the tracked fleets, plus the player's. Changed through [trackFleet] and [clearTrackedFleets]. */
+        val activeFleets: List<CampaignFleetAPI>
+            get() = ArrayList(trackedFleets).also { it.add(Global.getSector().playerFleet) }
+
+        private fun trackFleet(fleet: CampaignFleetAPI) {
+            if (fleet != Global.getSector().playerFleet) trackedFleets.add(fleet)
+        }
+
+        @JvmStatic
+        fun clearTrackedFleets() = trackedFleets.clear()
 
         var mergeCheck = false
 
@@ -437,26 +437,13 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
             return null
         }
 
+        /**
+         * Stops tracking fleets the player is no longer near. Their ships keep their modifications: those live on
+         * the ships' own variants and go away with the fleet ([reportFleetDespawned]).
+         */
         private fun checkNearbyFleets() {
-            var removedFleet = false
-            val playerFleet = Global.getSector().playerFleet
-            val it = activeFleets.iterator()
-            while (it.hasNext()) {
-                val fleet = it.next()
-                if (fleet == playerFleet) {
-                    continue
-                }
-                if (!fleet.isAlive
-                    || fleet.containingLocation != playerFleet.containingLocation
-                ) {
-                    removedFleet = true
-                }
-                if (removedFleet) {
-                    dlog(String.format("Fleet %s was not found in player location", fleet.nameWithFaction))
-                    removeExtraSystemsFromFleet(fleet)
-                    it.remove()
-                }
-            }
+            val playerFleet = Global.getSector().playerFleet ?: return
+            trackedFleets.removeAll { !it.isAlive || it.containingLocation != playerFleet.containingLocation }
         }
 
         private fun removeExtraSystemsFromFleet(fleet: CampaignFleetAPI) {
@@ -472,7 +459,7 @@ class CampaignEventListener(permaRegister: Boolean) : BaseCampaignEventListener(
             for (member in fleet.fleetData.membersListCopy) {
                 if (!isInFleet(member.id, Global.getSector().playerFleet)) {
                     dlog(String.format("Removed mods for member %s", member.id))
-                    ShipModLoader.remove(member, member.variant)
+                    ShipModLoader.removeWholeShip(member)
                 }
             }
         }
