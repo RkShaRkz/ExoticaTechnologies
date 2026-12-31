@@ -1,0 +1,57 @@
+Plan: Stage 2 framework hot-path optimization (advanceInCombat / advanceInCampaign)
+
+Status (2026-12-31)
+- Stage 1 / perf pass 1 (slot-path FPS regression) completed and user-validated: ModuleSlotPathsUtils weak identity memo + cache-first VariantTagProvider.findModifications() + single-pass unique hull-id lookup. FPS recovered from ~1 FPS to baseline ~30 FPS, up to ~60 FPS (game max) with 1:1 ship simulation.
+- This is a separate plan (not a module-keying revision) because Stage 1 resolved the critical regression; remaining work is further framework hot-path optimization.
+- Scope is framework-internal hot paths only. Does NOT change Exotic subclass advance* internals and does NOT change slot-path keying semantics.
+
+Scope
+- Framework hot paths only: ExoticaTechHM (advanceInCampaign, advanceInCombat, applyEffectsBeforeShipCreation, applyEffectsAfterShipCreation, applyEffectsToFighterSpawnedByShip), ExoticaEveryFramePlugin.advance, ShipModLoader read helpers used by them.
+- Preserve behavior/ordering: canonical exotic/upgrade order, exotics before upgrades, mods-local precedence over other whole-ship entries, shouldSkipModification gating, existing IllegalStateException invariants, and all cross-ship/identical-module ownership rules.
+- No AlphaSubcore/FullMetalSalvo test-source changes in commits. No unrelated dirty-file commits.
+
+Hot spots (evidence)
+- ExoticaTechHM.advanceInCampaign (ExoticaTechHM.java:237): ShipModLoader.get() runs even for root path where result is only needed on !isRoot child branch; ModuleVariantHierarchy.findRootVariantId() allocates a HashSet on every call; getWholeShipMods() rebuilds whole-ship list every frame (resolveRootVariant/findShipScopedRootVariant can scan active fleets/members/trees for child/leaf variants; per-node key string concats; readVariants.any linear identity scan; path allocations; checkRefitVariant/findWholeShipGraphSlotPath); ExoticsHandler.INSTANCE.getEXOTIC_LIST() allocates a new list per shipMods entry per frame.
+- ExoticaTechHM.advanceInCombat (ExoticaTechHM.java:384): findMemberFromShip() usually O(1) but can fall back to active-fleet scans; getAllForStats() re-resolves member and rebuilds whole-ship list then distinct()s an already-deduped set. applyEffects* share the same pattern.
+- All four ExoticaTechHM loops (advanceInCombat/applyEffectsBeforeShipCreation/applyEffectsAfterShipCreation/applyEffectsToFighterSpawnedByShip): nested O(exotics+upgrades * wholeShipMods) scans with repeated map lookups and repeated EXOTIC_LIST allocations.
+- ExoticaEveryFramePlugin.advance (ExoticaEveryFramePlugin.kt:32): rebuilds filtered mutable ship list every frame; checks hasInitialized for all registered mods per modded ship per frame.
+- ShipModLoader.getAllForStats() (ShipModLoader.kt:307): redundant .distinct() over a set-built list; all ShipModLoader companion methods are @Synchronized on one inst lock (acceptable for now, but avoid adding more work under the lock).
+- ExoticsHandler.getEXOTIC_LIST() (ExoticsHandler.kt) allocates EXOTICS.values.toList() on every access.
+
+Tier 1 — low-risk, no new cross-call invalidation
+1. ExoticsHandler.EXOTIC_LIST: return a cached immutable snapshot updated only in populateExotics()/addExotic() (preserve LinkedHashMap order). Removes per-call allocation across ExoticaTechHM, ShipModifications, UI, commands.
+2. ModuleVariantHierarchy.findRootVariantId(childVariantId): early-return null when variantIdToParentId does not contain childVariantId; allocate the cycle-guard HashSet lazily only when climbing past the first parent. Zero allocations for root/single-module variants.
+3. ExoticaTechHM.advanceInCampaign:
+   - Move ShipModLoader.get(member, member.getVariant()) into the !isRoot branch (only place it is used).
+   - Skip shipMods entries where !shipMods.shouldApplyHullmod() before iterating exotics/upgrades.
+   - Hoist EXOTIC_LIST lookup outside the per-shipMods loop (use cached list from step 1).
+   - Keep root/child semantics and whole-ship campaign effects anchored on root only.
+4. ExoticaTechHM advanceInCombat/applyEffects* loops:
+   - Replace nested (for each exotic/upgrade scan wholeShipMods) with one index pass over wholeShipMods building key->ShipModifications (last-wins map, identity/contains semantics equivalent to current "last match wins" scan).
+   - Then iterate canonical EXOTIC_LIST / UPGRADES_LIST once per ship/module: one map/contains check to determine presentSomewhereOnShip + owning mods; preserve mods-local precedence and shouldSkipModification decision; preserve IllegalStateException when ownership/presence is inconsistent.
+   - Extract a small private helper (Java static/private method) so advanceInCombat, applyEffectsBeforeShipCreation, applyEffectsAfterShipCreation, applyEffectsToFighterSpawnedByShip share it without behavior drift.
+   - Hoist EXOTIC_LIST once per method call.
+5. ShipModLoader.getAllForStats(): remove redundant .distinct() (source already uses MutableSet + list conversion). Keep @Synchronized contract unchanged.
+6. ExoticaEveryFramePlugin.advance:
+   - Build/compare live-ship sets without allocating a new filtered mutable list every frame where practical; fix the existing size-only new/removed detection miss (ships swapped with same count) by comparing membership/identity.
+   - Initialize registered upgrades/exotics once per engine (or guard with a single engine-scoped initialized marker) instead of hasInitialized checks for every mod per ship per frame; keep per-ship on-enter/on-remove/always callbacks unchanged.
+
+Tier 2 — higher payoff, requires explicit invalidation (only after Tier 1 measured)
+7. Memoize expensive whole-ship/root-resolution reads for per-frame callers:
+   - Candidate: weak identity-keyed cache for ShipModLoader.getWholeShipMods/getAllDataFromStatsAPI results and/or FleetMemberUtils.findShipScopedRootVariant, keyed by stable-enough object identity (member variant/root variant/refit variant snapshot) plus a generation/version.
+   - Invalidate on VariantTagProvider.set/remove/clearCache and any refit-confirm/variant-rebuild path that changes tags or module graphs (confirm actual call sites: ShipModLoader.set/remove, VariantTagProvider.clearCache, RefitButtonAdder/fixVariant flows). Do NOT serve stale data across install/remove.
+   - Be conservative in refit screen contexts; prefer no cross-frame stale cache while actively editing unless keyed by exact refit graph identity.
+8. Consider reducing repeated findMemberFromShip/findMemberForStats work inside ExoticaTechHM by reusing the already-resolved member/mods in a single method invocation where safe (no new mutable global state). Do not weaken moduleMap identity semantics.
+
+Deferred / risks (do not mix into this perf pass)
+- FleetMemberUtils.moduleMap is hullVariantId-keyed and cleared/repopulated in applyEffectsBeforeShipCreation; identical twin modules can collide. Correctness risk, but changing it needs dedicated validation.
+- Unnamed outside-refit resolveWholeShipRootMember fail-closed remains unvalidated in combat/simulation/twin contexts (safe against contamination, possible false negative).
+- ShipModLoader global @Synchronized lock: acceptable for now; widening cache scope may increase lock contention—measure before restructuring.
+- Identity-based graph matching fallback in VariantTagProvider write-through: keep until diagnostics prove a real NONE/UNPLACED_GRAPH/NO_GRAPH_ROOT/cross-ship strip case.
+
+Validation
+1. Build jar; confirm changes compile.
+2. Reproduce/compare FPS and log volume in the same heavy scenario; confirm no avoidable per-frame whole-ship rebuild/list-allocation churn remains.
+3. Rerun test-plans/test_plan-Exotic_installations_with_multiple_same_ships_that_have_identical_modules.txt end-to-end (install, refit confirm, save/reload, AlphaSubcore uninstall, no cross-fleet leak).
+4. Spot-check a non-identical module ship and a single-module ship for upgrade/exotic campaign/combat effects.
+5. Keep commits scoped: only touched source files; exclude jars/CRLF-churn/symlink rewrites/.opencode-brain/untracked test artifacts unless requested.

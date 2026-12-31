@@ -1,0 +1,27 @@
+TEST PLAN/SCRIPT:
+0) apply the "test" FullMetalSalvo
+
+1) addship tbj_overslaught_Standard (ship1)
+2) addship tbj_overslaught_Standard (ship2)
+3) addship tbj_overslaught_Standard (ship3)
+4)
+et_addexotic FullMetalSalvo
+et_addexotic NanotechArmor
+et_addexotic ShipFishingHookSystem
+et_addexotic SpooledFeeders
+et_addexotic ShipRepulsorSystem
+et_addexotic SpooledFeeders
+
+5) on ship2 install NanotechArmor on left child, ShipFishingHookSystem and SpooledFeeders on right child, FullMetalSalvo on root module
+6) on ship3 install nothing on left child, SpooledFeeders on right child, ShipRepulsorSystem on root module
+7) validate ship1 has no exotica and none of it's modules have increased stats or have highlight
+8) validate ship2 has highlight and increased stats on all modules and has NanotechArmor on left child, ShipFishingHook and SpooledFeeders on right child, FullMetalSalvo on root
+9) validate ship3 has NO highlight NOR increased stats on all modules and has nothing on left child, SpooledFeeders on right child and ShipRepulsorSystem on root
+10) save and exit game
+11) resume game
+12) perform steps 7/8/9 again
+13) uninstall SpooledFeeders from ship2's right module
+14) validate that only ship2 got affected and ship3 still has SpooledFeeders on right module
+15) reinstall SpooledFeeders on ship2's right module
+16) uninstall SpooledFeeders from ship3's right module
+17) validate that only ship3 got affected and ship2 still has SpooledFeeders on right module

@@ -1,0 +1,167 @@
+# Plan: DIAG instrumentation for AlphaSubcore uninstall child-module clobber
+
+## Intent
+
+Uninstalling AlphaSubcore from a multimodule ship leaves the left child module showing
+the right child module's exotica. AlphaSubcore is a whole-ship HullmodExotic, so its
+onDestroy/onInstall path walks every installed variant, reads ShipModifications through
+ShipModLoader/VariantTagProvider, mutates them, and writes them back through
+ShipModLoader.set + ExoticaTechHM.addToFleetMember.
+
+The goal of this plan is diagnosis only: add focused [DIAG] logging that proves, for every
+read and write during the install/uninstall sequence, which FleetMemberAPI, which
+ShipVariantAPI instance, which ShipModifications object (identity hash), and which exotic
+keys were involved. No behaviour is changed.
+
+## Scope
+
+Touched files (all diagnostics-only):
+
+- src/exoticatechnologies/util/Extensions.kt
+- src/exoticatechnologies/modifications/VariantTagProvider.kt
+- src/exoticatechnologies/modifications/ShipModLoader.kt
+- src/exoticatechnologies/modifications/PersistentDataProvider.kt
+- src/exoticatechnologies/modifications/ShipModFactory.kt
+- src/exoticatechnologies/modifications/exotics/impl/HullmodExotic.kt
+- src/exoticatechnologies/hullmods/exotics/HullmodExoticHandler.kt
+- src/exoticatechnologies/hullmods/ExoticaTechHM.java
+
+Out of scope:
+
+- FullMetalSalvo and its working-tree changes.
+- Any functional fix to variant resolution, tagging, or hullmod propagation.
+- ZigguratDataProvider (not relevant unless the repro hull is the Ziggurat).
+- Removing existing operational logs.
+
+## Logging infrastructure
+
+No AnonymousLogger usage. Per-file loggers are used because the user requested that the
+existing logger be reused, adding one only where missing.
+
+In Extensions.kt:
+
+- object Diagnostics: depth counter (AtomicInteger), @JvmStatic start(), stop(), isEnabled().
+- fun Logger.diagnosticLog(msg: String): prefixes [DIAG] and logs at Level.ERROR only while
+  Diagnostics.isEnabled().
+- fun ShipVariantAPI.diagVariant(): hullVariantId + identity hash.
+- fun ShipModifications?.diagMods(): identity hash + exotic key set, or "mods=null".
+
+Logger availability:
+
+- VariantTagProvider, HullmodExoticHandler, HullmodExotic, ShipModFactory already have one.
+- ShipModLoader and PersistentDataProvider get a private logger.
+- ExoticaTechHM.java keeps its existing static log; a private static diag(String) helper is
+  gated by Diagnostics.isEnabled().
+
+Diagnostic windows:
+
+- HullmodExotic.onInstall is renamed to private doOnInstall; the override wraps it in
+  Diagnostics.start() / finally Diagnostics.stop().
+- HullmodExotic.onDestroy is renamed to private doOnDestroy; same wrapper, so the early
+  CHANGE-A return still closes the window.
+- Only install and uninstall sequences produce DIAG lines; idle per-frame reads do not flood
+  the log. The depth counter tolerates nested install/uninstall calls.
+
+## Instrumentation
+
+1. HullmodExotic.onInstall/onDestroy
+   - Entry: member.id, member variant diagVariant, installsOnWholeShip.
+   - Anchor resolution: resolved root member id + root variant diagVariant, or the null branch.
+   - Every flow callback: callback name, moduleVariant diagVariant, whether the optional mods
+     were present, and diagMods for the passed mods.
+
+2. HullmodExotic.unapplyExoticHullmodAndRemoveExoticaAndHullmod
+   - member.id, moduleVariant diagVariant, optional-present vs manual-fetch branch.
+   - diagMods before removeExotic, removeExotic result, diagMods after.
+   - Explicit line before ShipModLoader.set showing the exact mods object being written.
+   - Explicit lines around ExoticaTechHM.addToFleetMember and removeHullmodFromVariant.
+
+3. HullmodExoticHandler
+   - getCorrectMods: member.id, variant diagVariant, fleetMemberMods diagMods, variantMods
+     diagMods, chosen source (variant tag vs fleet member/provider), and whether both exist
+     with different identities.
+   - CheckAndRemoveFromAllChildModulesVariants: parent variant diagVariant, entire
+     listOfVariantsWeInstalledOn (ids), skip-parent decision, per-iteration variant and mods.
+   - CheckAndRemoveFromMemberModule: member id, variant diagVariant, mods, should/remove
+     results.
+   - removeHullmodExoticFromVariant: parent member id, requested variant, matched
+     variantToRemove and whether it is the same instance (===), installed list sizes.
+
+4. ShipModLoader
+   - getData: member.id, variant diagVariant, winning provider class name, diagMods.
+   - getFromVariant: variant diagVariant, diagMods.
+   - saveData: member.id, variant diagVariant, diagMods, and for every provider whether set()
+     was called or skipped (setOnlyIfFirst + i == 0 rule).
+   - removeData: member.id, variant diagVariant, provider.
+   - getWholeShipModsData: root and refit graph diagVariant, identity-equal flag, final list.
+   - collectWholeShipMods: each visited variant diagVariant, dedupe key, diagMods.
+
+5. VariantTagProvider
+   - get: member.id, requested variant diagVariant, TTL eviction branch, exact cache hit,
+     fuzzy cache hit with requested key + matched key + diagMods, tag-read branch, miss.
+   - set: member.id, variant diagVariant, diagMods, invalidation, tags stripped/added.
+   - remove: member.id, variant diagVariant, stripped tag count.
+   - invalidateVariantAcrossAll: variantId prefix and every purged member:cacheKey entry.
+   - writeThrough: target id, each graph root diagVariant, matched node diagVariant.
+   - findVariantInTree: target id, root diagVariant, match kind ROOT_EXACT / ROOT_FUZZY /
+     CHILD_EXACT / CHILD_FUZZY / NONE, matched node diagVariant, and fuzzy-candidate count
+     (ambiguous fuzzy matches are the prime sibling-clobber suspect).
+   - getFromVariant / removeFromTags: variant diagVariant and resulting diagMods/tag count.
+
+6. PersistentDataProvider
+   - get: member.id, requested variant diagVariant, found persistent mods diagMods.
+   - Explicit warning line for the super.set(member, variant, mods) side effect, because it
+     writes a root member's persistent mods onto whatever variant object was passed in.
+   - set: log before the intentional RuntimeException; remove: log the member id.
+
+7. ShipModFactory
+   - generateForFleetMember: member.id, variant diagVariant, whether mods were found or newly
+     created (identity + exotic keys).
+   - generateForChildModules: for each child variant, whether existing mods were found or a new
+     empty ShipModifications was written (with identity and exotic keys).
+
+8. ExoticaTechHM.addToFleetMember
+   - Entry: member.id, variant id + identity hash, resolvedRootMember id, rootVariantId,
+     rootMember id, isChild.
+   - wholeShipMods count, consolidateHullmod result, and which branch ran (apply vs
+     removeHullmodEverywhere).
+   - Only added lines; existing behaviour untouched.
+
+## Log format
+
+Single line per event, greppable tokens:
+
+  [DIAG] <Class> <event> mid=<fleet member id> vid=<hullVariantId>@<identityHex>
+         mods=<mods@identityHex[keys]|mods=null> root=<...> ckey=<...>
+         match=<EXACT|FUZZY|TAG|ROOT_FUZZY|...>
+
+All DIAG lines are emitted at Level.ERROR so the existing MIN_LOG_LEVEL = WARN does not
+suppress them.
+
+## Reproduction and analysis
+
+1. User rebuilds the JAR in the IDE (no local compiler in this workspace).
+2. Load a save with ship1/ship2; record the expected left/right exotic sets.
+3. Install distinct exotics on the left and right modules and install AlphaSubcore on both
+   ships, then uninstall AlphaSubcore from ship1 and then ship2.
+4. Provide the full starsector.log.
+
+Analysis sequence:
+
+- Find [DIAG] VTP.get where the requested left id hits FUZZY with a right cache key.
+- Find findVariantInTree returning ROOT_FUZZY or an ambiguous CHILD_FUZZY for a module target.
+- Check getCorrectMods where variantMods and fleetMemberMods differ and the chosen object
+  matches the sibling's exotic set.
+- Check PersistentDataProvider.get called with mid=<root> and vid=<child>.
+- Compare unapply pre/post exotic sets: if the left already contained the right's set before
+  removeExotic, the clobber happened earlier (install); otherwise it happened during the
+  uninstall writes.
+
+## Constraints
+
+- All edits through the edit tool to preserve each file's existing line endings (most files
+  are CRLF; HullmodExotic.kt is LF).
+- No new dependencies, no modern Java features, no !! and no Elvis operators.
+- No changes to archived/completed plan files.
+- Diagnostics remain until the root cause is confirmed; both the real fix and the diagnostic
+  removal require a follow-up revision and a completed plan per RULES.md.

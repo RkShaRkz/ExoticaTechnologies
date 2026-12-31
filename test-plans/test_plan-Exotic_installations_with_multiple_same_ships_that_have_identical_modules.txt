@@ -1,0 +1,35 @@
+TEST PLAN/SCRIPT:
+0) apply the "test" FullMetalSalvo and "test" AlphaSubcore
+
+1) addship edshipyard_helltrain_warfreighter (ship1)
+2) addship edshipyard_helltrain_warfreighter (ship2)
+3) addship edshipyard_helltrain_warfreighter (ship3)
+4)
+et_addexotic AlphaSubcore
+et_addexotic AmmoCraftingSystem
+et_addexotic AmmoCraftingSystem
+et_addexotic NanotechArmor
+et_addexotic FullMetalSalvo
+et_addexotic NanotechArmor
+et_addexotic ShipFishingHookSystem
+et_addexotic SpooledFeeders
+et_addexotic ShipRepulsorSystem
+et_addexotic SpooledFeeders
+et_addexotic SpooledFeeders
+
+5) on ship1 install AlphaSubcore on root module, AmmoCraftingSystem on first module, NanotechArmor on third module, AmmoCraftingSystem on last (fifth) module
+6) on ship2 install FullMetalSalvo on root module, NanotechArmor on first child, ShipFishingHookSystem on second child, SpooledFeeders on third child
+7) on ship3 install ShipRepulsorSystem on root module, SpooledFeeders on third child, SpooledFeeders on last (fifth) child, 
+8) validate ship1 has highlight and increased cargo by 2345 on all modules, has AmmoCraftingSystem on first/last module and NanotechArmor on third module and nothing (except AlphaSubcore since it installs everywhere) on other children (second and fourth child)
+9) validate ship2 has highlight and increased stats (armor and cargo + 1000) on all modules and has FullMetalSalvo on root, NanotechArmor on first child, ShipFishingHook on second child and SpooledFeeders on third child, and nothing on other children (fourth and fifth child)
+10) validate ship3 has NO highlight NOR increased stats on all modules and has ShipRepulsorSystem on root module and SpooledFeeders on third and last child and nothing on other children (first, second, fourth child)
+11) save and exit game
+12) resume game
+13) perform steps 8/9/10 again
+14) uninstall SpooledFeeders from ship2's third child module
+15) validate that only ship2 got affected and ship3 still has SpooledFeeders on third child module
+16) reinstall SpooledFeeders on ship2's third child module
+17) uninstall SpooledFeeders from ship3's third child module
+18) validate that only ship3 got affected and ship2 still has SpooledFeeders on third child module
+19) uninstall AlphaSubcore from ship1's root module
+20) validate that OP resets across whole ship propertly and that it loses highlight everywhere

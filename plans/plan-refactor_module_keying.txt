@@ -1,0 +1,78 @@
+Plan: Refactor module keying by slot path (issue #76 F1/F2/F4)
+
+Scope
+- Recreate PR #80's production behavior without test-only seams.
+- No test files, fakes, or engine-free test hooks.
+- Do not include diagnostics in the fix build; restore the diagnostic stash only after verification.
+- Do not change static moduleMap or findMemberByVariantId resolution.
+
+Design decisions
+- ModuleSlotPathsUtils is the only place that knows slot paths.
+- The unplaced marker is UNPLACED_INDICATOR = "$\$UNPLACED$$", mirroring VariantTagProvider's EXOTICA_INDICATOR naming and string style.
+- ShipModLoader.Provider stays unchanged. A narrow ModuleSlotDataProvider interface is implemented only by VariantTagProvider; PersistentDataProvider and ZigguratDataProvider keep answering through plain get().
+- Whole-ship reads use the member tree and member.checkRefitVariant() only. The refit display tree is not read by ShipModLoader.
+- VariantTagProvider.writeThrough keeps the pre-existing display-tree mirror because live refit UI writes depend on it. getRefitDisplayMemberVariant() helps place a detached display module through its original.
+- PR's private ShipGraphs becomes a standalone ModuleWriteGraphContext instead of a private nested class.
+- All new methods carry KDoc explaining why they exist. No new external dependencies, no modern Java features, no !! and no new Elvis operators.
+
+Implementation
+1. Add src/exoticatechnologies/util/ModuleSlotPathsUtils.kt:
+   - ROOT_SLOT_PATH and UNPLACED_INDICATOR.
+   - childSlotPath, joinSlotPaths, forEachModuleVariantWithSlotPath.
+   - findInstanceSlotPath, findVariantAtSlotPath, findRelativeSlotPath.
+   - findOnlyVariantSlotPathWithHullId, findGraphRootSlotPath, isCopyOfShip.
+2. Add src/exoticatechnologies/modifications/dataproviders/ModuleSlotDataProvider.kt with getAtSlotPath(member, variant, slotPath).
+3. Update ShipModLoader:
+   - Add a private slot-aware getData overload that calls getAtSlotPath only when a provider implements ModuleSlotDataProvider.
+   - Pass known slot paths from getAllDataFromStatsAPI/collectModuleMods.
+   - Key whole-ship reads by (member.id, hullVariantId, slotPath).
+   - Place the refit graph by instance, as a ship copy, through member.variant, or under ModuleSlotPathsUtils.UNPLACED_INDICATOR.
+   - Remove the display-tree union from getWholeShipModsData and update stale comments.
+4. Update VariantTagProvider:
+   - Change cache to member -> hullVariantId -> slotPath -> ShipModifications.
+   - Add getAtSlotPath and shared lookup logic; exact/fuzzy cache hits must share the same slot.
+   - Keep write invalidation by hullVariantId across all slots.
+   - Cache only variants whose slot can be determined.
+   - Replace findVariantInTree with slot-aware mirroring through ModuleWriteGraphContext.
+   - Keep display-tree write mirroring, gated to the acting member.
+5. Add RefitButtonAdder.getRefitDisplayMemberVariant(member) with the same attribution gate as getRefitDisplayVariant(member).
+6. Update stale comments in FleetMemberUtils and ExoticaTechHM.
+
+Verification
+- User-side manual compile and game test after implementation.
+- Repro: two or three tbj_overslaught_Standard ships; FullMetalSalvo on ship2 right child and NanotechArmor on ship3 left child; verify save/load keeps each exotic on its own ship.
+- Verify multiple identical child modules each keep independent modifications.
+- Verify existing whole-ship install/uninstall and refit UI write-through still work.
+
+Follow-up: root FullMetalSalvo display strip (test-results3.txt step 5)
+- Root cause: removeHullmodEverywhere used the un-gated getRefitDisplayVariant(), so a
+  different ship sharing the same hull could strip the refitted ship's display tree. After the
+  root FullMetalSalvo install on mid=116fc, mid=116f8 stripped ...@18ce552b and removed the
+  highlight/hullmod from the ship being edited.
+- Fix: use the gated getRefitDisplayVariant(member) overload. Keep the existing identity checks
+  only to avoid double-stripping the same tree; they are not attribution predicates.
+- This fix build contains no diagnostics. Restore the diagnostic stash only after it is verified.
+- Verification: test-results3.txt steps 4-5 show the highlight; unit uninstall still strips;
+  no STRIP_DISPLAY targets a display tree belonging to another member id.
+- Deferred: replace identity-based graph matching only if diagnostics show writtenSlot
+  NONE/UNPLACED_GRAPH, NO_GRAPH_ROOT, or recurring cross-ship strips.
+
+Follow-up: cross-ship root misattribution (test-results4.txt steps 6 and 16)
+- Root cause: ExoticaTechHM.addToFleetMember replaced the already-correct
+  resolveWholeShipRootMember result with findMemberByVariantId(member, rootVariantId).
+  Identical ships share root variant id tbj_overslaught_Standard, and variantTreeOwns falls
+  back to string equality, so the first matching ship root wins.
+- Step 6: mid=13769 resolvedRootMid=130e6 but rootMid=130de; whole-ship read count=0 on the
+  wrong ship, so the right-child install anchored on ship1.
+- Step 16: mid=14f11 resolvedRootMid=130e6 but rootMid=130de; the empty wrong ship produced
+  shouldApply=false and STRIP, removing exoticatech from the edited right child even though
+  ship3 still has ShipRepulsorSystem on its root.
+- Fix: keep resolvedRootMember as the authoritative rootMember. Remove the
+  findMemberByVariantId remap and its static import from ExoticaTechHM. The utility function
+  itself is unchanged, per scope.
+- Step 6 is a transient cross-ship highlight, not intended persistence: the wrong root left the
+  edited child's hierarchy cache unattributed, so it briefly read ship2's FullMetalSalvo before
+  the root install refreshed the cache. The right child must never highlight at all.
+- Verification: step 6 must log rootMid=130e6, count=3, and must NOT show the transient
+  right-child highlight. Step 16 must log rootMid=130e6, count=3, shouldApply=true, no STRIP,
+  and retain the right-child hullmod. Step 17 must leave ship2 untouched.
