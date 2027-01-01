@@ -233,6 +233,9 @@ public class ETModPlugin extends BaseModPlugin {
                 // Should overlay exotic icon over exotic item - looks better without it
                 boolean shouldOverlayIcons = safeUnboxing(LunaSettings.getBoolean(MOD_ID, "exoticatechnologies_exoticIconOverlay"));
                 ExoticSpecialItemPlugin.setShouldOverlayExoticIconOverExoticItemIcon(shouldOverlayIcons);
+
+                // Whether scuttling a ship returns its upgrades and exotics as chips
+                ETModSettings.RETURN_CHIPS_ON_SCUTTLE = safeUnboxing(LunaSettings.getBoolean(MOD_ID, ETModSettings.RETURN_CHIPS_ON_SCUTTLE_KEY));
             }
         }
 

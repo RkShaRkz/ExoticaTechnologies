@@ -18,8 +18,13 @@ public class ETModSettings {
     public static final String MARKET_UPGRADE_SCALE = "marketUpgradeScale";
     public static final String INDUSTRY_PRODUCTION_BANDWIDTH_MULT = "industryBandwidthGenerationMultipliers";
     public static final String MAX_EXOTICS_KEY = "maxExotics";
+    public static final String RETURN_CHIPS_ON_SCUTTLE_KEY = "exoticatechnologies_returnChipsOnScuttle";
 
     public static int MAX_EXOTICS = 2;
+    /**
+     * Whether scuttling a ship returns its upgrades and exotics to the player's cargo as chips. Off by default.
+     */
+    public static boolean RETURN_CHIPS_ON_SCUTTLE = false;
 
     private static JSONObject modSettings = null;
     private static Map<String, Float> productionBandwidthMults = new HashMap<>();
