@@ -1,0 +1,33 @@
+Plan revision 1: Refactor module keying by slot path (issue #76 F1/F2/F4)
+
+Base plan: plan-refactor_module_keying.txt (unchanged). This revision records status, discovered follow-ups, and remaining validation/gaps. Do not rewrite the base plan.
+
+Status (2026-12-31)
+- Base implementation items 1-6: implemented on branch `slot-path-module-keying`.
+- Base follow-up "root FullMetalSalvo display strip" (test-results3 step 5): fixed/validated as documented in base plan.
+- Base follow-up "cross-ship root misattribution" (test-results4 steps 6/16): fixed/validated as documented in base plan.
+- Identical-module Helltrain / AlphaSubcore scenario: confirmed working by user (`test-results14.txt` green: no SHIP1->SHIP3 leak, save/reload OK, extended uninstall OK).
+- Overall: functionally close; awaiting more gameplay testing to surface missed cases. Keep fixing on this branch while any reproducible issue remains.
+
+Discovered follow-up A: unnamed mid/root-shaped refit actor leak (AlphaSubcore, test-results11/13) — DONE/VALIDATED
+- Symptom: SHIP1 AlphaSubcore install leaked into SHIP3 (identical Helltrain) during refit; evidence in test-results11/13.
+- Root cause: unnamed root-shaped refit actor remapped to cached RefitButtonAdder.rootMember (other identical Helltrain); FleetMemberUtils.rootCarriesModule() accepted hull/module-id equality without instance/slot-path ownership.
+- Fix (commits 598418a, f98f496; only src/exoticatechnologies/util/FleetMemberUtils.kt): named members self-anchor; unnamed root-shaped actors in refit fail closed (null); cached refit root used only when rootCarriesModule() proves ownership by instance/slot-path containment; hull-id/fuzzy/direct matches diagnostic-only. Unnamed outside-refit actors also fail closed.
+- Evidence: test-results14.txt green (no SHIP1->SHIP3 leak, save/reload OK, extended AlphaSubcore uninstall OK). No unnamed outside-refit resolveWholeShipRootMember actors observed in that run.
+
+Discovered follow-up B: per-frame FPS regression after slot-path work — FIXED/VALIDATED (perf pass 1)
+- Symptom: severe FPS drop (reported ~1 FPS) in a save after the slot-path changes.
+- Root cause: VariantTagProvider.resolveSlotPath() ran before cache use on every ShipModLoader.get()/read path, forcing ModuleSlotPathsUtils.findInstanceSlotPath()/findGraphRootSlotPath() (up to ~5 full getModuleVariant() tree walks per ship/frame; worse for identical-sibling N-module ships) and preventing useful caching on unplaceable slots.
+- Fix (implemented/built; staged in working tree): weak identity-keyed (shipRoot,targetVariant) memo in ModuleSlotPathsUtils (WeakReference keys, frozen System.identityHashCode, === equality; stores String? + containsKey because Optional is an inline class over nullable Any? so Optional.empty() erases to null; amortized GC-shell prune; clearCache()). Single-pass count-and-locate in findOnlyVariantSlotPathWithHullId(). VariantTagProvider.findModifications() made cache-first (defer resolveSlotPath() until cache usable / fresh-store path) and clearCache() clears slot-path memo. No KDoc/inline comments deleted.
+- Evidence (user-confirmed): FPS recovered from ~1 FPS to baseline ~30 FPS, up to ~60 FPS (game max) with 1:1 ship simulation.
+
+Remaining validation / open gaps
+- Outside-refit unnamed fail-closed (FleetMemberUtils.resolveWholeShipRootMember returns null) is unvalidated in combat/simulation/twin contexts. It is safer than contamination but can produce a false-negative (ZERO whole-ship work) for an unnamed leaf outside refit. If observed, keep fail-closed as default and add a proven-ownership fallback only with evidence.
+- FleetMemberUtils.moduleMap remains hullVariantId-keyed and is cleared in ExoticaTechHM.applyEffectsBeforeShipCreation; identical twin modules can collide. Correctness/perf risk, not changed in this line of work.
+- Identity-based graph matching fallback remains deferred: replace only if diagnostics show writtenSlot NONE/UNPLACED_GRAPH, NO_GRAPH_ROOT, or recurring cross-ship strips.
+- Working tree is dirty with unrelated CRLF line-ending churn, symlink-path rewrites, .opencode-brain pointer, rebuilt jar, and untracked local artifacts; keep out of commits. Do not commit AlphaSubcore/FullMetalSalvo test changes unless explicitly requested.
+- Regression check when touching hot paths (Stage 2): rerun `test-plans/test_plan-Exotic_installations_with_multiple_same_ships_that_have_identical_modules.txt` (install, refit confirm, save/reload, AlphaSubcore uninstall, no cross-fleet leak).
+
+Commit/bookkeeping notes
+- Relevant commits on branch: 598418a, f98f496 (+ perf pass 1 source changes staged/built; commit after validation/scoping as appropriate).
+- Next code commit should include only the intended source files, not unrelated dirty files.

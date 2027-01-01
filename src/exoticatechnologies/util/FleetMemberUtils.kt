@@ -229,8 +229,8 @@ object FleetMemberUtils {
      *    its tree may receive fresh data.
      * 4. A root whose tree INSTANCE-contains [variant] (unique owner, breaks identical hull ties
      *    deterministically in the stable campaign graph).
-     * 5. A root whose tree EXACTLY contains [targetId] (mirrors the [findVariantInTree] exact step:
-     *    differing hull ids under a shared prefix disambiguate duplicate-hull ships).
+     * 5. A root whose tree EXACTLY contains [targetId] (an exact id match is tried before any
+     *    fuzzy one: differing hull ids under a shared prefix disambiguate duplicate-hull ships).
      * 6. Same-fleet fuzzy fallback (never a cross-fleet fuzzy first-match), preserving the old
      *    single-ship behavior.
      *
@@ -326,9 +326,9 @@ object FleetMemberUtils {
      *   displayed — [RefitButtonAdder.rootMember], cached from the UI — is the unambiguous
      *   anchor for the ship being refitted, even when transient station‑module members
      *   enter the flow. FleetMember ids are stable across churn.
-     * - **Outside refit** (planet‑side exoticatech shop / campaign): the entering [member]
-     *   itself is the real root FleetMemberAPI the flow was invoked for. Its id is stable,
-     *   so anchor directly; never cross‑fleet scan.
+     * - **Outside refit** (planet‑side exoticatech shop / campaign): a named [member] anchors on
+     *   itself by stable id. Unnamed/transient actors have no safe screen anchor, so fail
+     *   closed (`null`); never cross‑fleet scan.
      * - **Named members**: if [FleetMemberAPI.getShipName] is non‑empty, the member always
      *   anchors on itself. FleetMember ids are consulted only when no other identifier exists.
      *
@@ -346,8 +346,9 @@ object FleetMemberUtils {
      *
      * A child‑module member carries no ship name (`member.shipName.isNullOrEmpty()`).
      * In this case the refit screen cache is the only source of attribution. The cached
-     * root must additionally carry that module, checked by variant‑id STRING equality;
-     * never `===` on variants, which reshuffle across fixVariant churn and refit cloning.
+     * root must additionally provably carry that module by instance/slot-path containment
+     * ([rootCarriesModule]); never `===` on variants, which reshuffle across fixVariant churn and
+     * refit cloning, and never hull/module-id equality (identical modules share IDs).
      *
      * ## Fail‑closed directive (plan‑rev11)
      *
@@ -356,7 +357,8 @@ object FleetMemberUtils {
      * the entering module, return null. The caller MUST then perform ZERO whole‑ship work —
      * never fall back to a transient/child FMAPI, whose id reshuffles every query.
      *
-     * The refit cache must not be consulted outside the refit screen: the planet‑side
+     * Outside refit, unnamed actors likewise fail closed (`null`) because there is no safe screen
+     * anchor. The refit cache must not be consulted outside the refit screen: the planet‑side
      * exoticatech dialog reports the REFIT tab as current while the cache holds the last
      * ship refitted, which previously caused installs to bleed onto the wrong ship.
      *
@@ -374,6 +376,16 @@ object FleetMemberUtils {
         }
 
         if (runningFromRefitScreen()) {
+            // Unnamed root-shaped actors are refit working copies (or otherwise unattributed roots).
+            // Never remap them to the screen-cached refit root by hull/module-id similarity:
+            // identical multi-module ships share hull ids and this causes cross-fleet contamination.
+            // Fail closed unless the actor is a real child module that can be proven to belong to
+            // the cached root by instance/slot-path containment.
+            val actorVariant = member.variant
+            if (actorVariant != null && actorVariant.stationModules.isNotEmpty()) {
+                return null
+            }
+
             val refitRoot = RefitButtonAdder.getRootMember() ?: return null
             val targetId = refitRoot.id
             for (fleet in activeFleets) {
@@ -385,15 +397,17 @@ object FleetMemberUtils {
             }
             return null
         }
-        return member
+
+        // Outside refit there is no safe screen anchor for unnamed child actors; fail closed.
+        return null
     }
 
     /**
-     * Whether [root]'s variant tree carries [member]'s variant by variant-id STRING equality - that
-     * is, whether [member] is [root] itself or one of its station modules.
+     * Whether [root]'s variant tree carries [member]'s variant by proven instance ownership.
      *
-     * String-only by design: two identical hulls share a hullVariantId, and `===` on variants is not
-     * dependable across fixVariant churn / refit cloning. Fails closed when a variant cannot be read.
+     * Identity/containment is instance-based: identical-hull fleet members and modules share hull
+     * variant ids, so hull-id equality is NOT sufficient. Accept only same variant instance or a
+     * proven slot-path/instance containment in the root's module graph.
      */
     private fun rootCarriesModule(root: FleetMemberAPI, member: FleetMemberAPI): Boolean {
         val rootVariant = root.variant
@@ -405,10 +419,15 @@ object FleetMemberUtils {
         if (memberVariantId == null || memberVariantId.isEmpty()) {
             return false
         }
-        if (rootVariant.hullVariantId == memberVariantId) {
+        if (rootVariant === memberVariant) {
             return true
         }
-        return rootVariant.stationModules.values.contains(memberVariantId)
+        if (treeInstanceContains(rootVariant, memberVariant)) {
+            return true
+        }
+        // Fallback for equivalent-but-not-identical instances: accept only when the candidate root
+        // contains the exact target instance at a concrete slot path.
+        return ModuleSlotPathsUtils.findInstanceSlotPath(rootVariant, memberVariant).isPresent()
     }
 
     /**
