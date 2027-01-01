@@ -33,6 +33,15 @@
     <orderEntry type="module-library" exported="">
       <library>
         <CLASSES>
+          <root url="jar://$MODULE_DIR$/libs/PatchLibAPI.jar!/" />
+        </CLASSES>
+        <JAVADOC />
+        <SOURCES />
+      </library>
+    </orderEntry>
+    <orderEntry type="module-library" exported="">
+      <library>
+        <CLASSES>
           <root url="jar://$MODULE_DIR$/../../Games/Starsector/mods/Industrial.Evolution3.3.e/jars/IndEvo.jar!/" />
         </CLASSES>
         <JAVADOC />
