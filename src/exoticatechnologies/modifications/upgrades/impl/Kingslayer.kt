@@ -24,12 +24,15 @@ class Kingslayer(key: String, settings: JSONObject): Upgrade(key, settings) {
     }
 
     private fun getDamageToCruisers(member: FleetMemberAPI, level: Int): Float {
-        return HULLSIZE_DAMAGE_MAP[member.hullSpec.hullSize]!! * 1f * level
+        return hullSizeDamage(member) * 1f * level
     }
 
     private fun getDamageToCapitals(member: FleetMemberAPI, level: Int): Float {
-        return HULLSIZE_DAMAGE_MAP[member.hullSpec.hullSize]!! * 2f * level
+        return hullSizeDamage(member) * 2f * level
     }
+
+    /** Only small hulls get the bonus: a cruiser or a capital can carry the upgrade, but it does nothing there. */
+    private fun hullSizeDamage(member: FleetMemberAPI): Float = HULLSIZE_DAMAGE_MAP[member.hullSpec.hullSize] ?: 0f
 
     override fun showDescriptionInShop(tooltip: TooltipMakerAPI, member: FleetMemberAPI, mods: ShipModifications) {
         val italicsLabel = StringUtils.getTranslation(key, "italics")
@@ -73,6 +76,7 @@ class Kingslayer(key: String, settings: JSONObject): Upgrade(key, settings) {
     override fun shouldShareEffectToOtherModules(ship: ShipAPI?, module: ShipAPI?) = true
 
     companion object {
-        private val HULLSIZE_DAMAGE_MAP = mutableMapOf(ShipAPI.HullSize.FRIGATE to 0.05f, ShipAPI.HullSize.DESTROYER to 0.025f)
+        /** Percent damage to cruisers per level; capitals take twice that. */
+        private val HULLSIZE_DAMAGE_MAP = mutableMapOf(ShipAPI.HullSize.FRIGATE to 5f, ShipAPI.HullSize.DESTROYER to 2.5f)
     }
 }
