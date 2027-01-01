@@ -61,6 +61,8 @@
 		"ExoticHeader": "Exotics",
 		"UpgradeHeader": "Upgrades",
 		"NotableShipsHeader": "Notable ships",
+		"ShipTooltipHeader": "Exotica technologies",
+		"ShipTooltipMore": "And ${count} more",
 		"ModsMissingText": "Upon a closer inspection by your intelligence officer, a small anomaly within the search results indicates to both of you now that =the ship has no Exotica technologies= installed. They aren't able to give a clear explanation why this was missed, only mentioning that a faint humming may have distracted them.",
 		"FleetScanOption": "Scan the fleet for Exotica technologies",
 		"DebrisFieldScanOption": "Scan the debris field for Exotica technologies"
