@@ -223,19 +223,19 @@ public class ETModPlugin extends BaseModPlugin {
         public void settingsChanged(@NotNull String modId) {
             if (modId.equalsIgnoreCase(MOD_ID)) {
                 // Max Exotics per ship
-                ETModSettings.MAX_EXOTICS = safeUnboxing(LunaSettings.getInt(MOD_ID, "exoticatechnologies_maxExoticas"));
+                ETModSettings.MAX_EXOTICS = safeUnboxing(LunaSettings.getInt(MOD_ID, ETLunaSettings.MAX_EXOTICS));
 
                 // Enable max bandwidth extensions
                 int bandwidthExtensionsLevelsEnabled =
-                        safeUnboxing(LunaSettings.getInt(MOD_ID, "exoticatechnologies_enableMaxBandwidthExtensionLevels"));
+                        safeUnboxing(LunaSettings.getInt(MOD_ID, ETLunaSettings.MAX_BANDWIDTH_EXTENSION_LEVELS));
                 Bandwidth.enableExtensions(bandwidthExtensionsLevelsEnabled);
 
                 // Should overlay exotic icon over exotic item - looks better without it
-                boolean shouldOverlayIcons = safeUnboxing(LunaSettings.getBoolean(MOD_ID, "exoticatechnologies_exoticIconOverlay"));
+                boolean shouldOverlayIcons = safeUnboxing(LunaSettings.getBoolean(MOD_ID, ETLunaSettings.EXOTIC_ICON_OVERLAY));
                 ExoticSpecialItemPlugin.setShouldOverlayExoticIconOverExoticItemIcon(shouldOverlayIcons);
 
                 // Whether scuttling a ship returns its upgrades and exotics as chips
-                ETModSettings.RETURN_CHIPS_ON_SCUTTLE = safeUnboxing(LunaSettings.getBoolean(MOD_ID, ETModSettings.RETURN_CHIPS_ON_SCUTTLE_KEY));
+                ETModSettings.RETURN_CHIPS_ON_SCUTTLE = safeUnboxing(LunaSettings.getBoolean(MOD_ID, ETLunaSettings.RETURN_CHIPS_ON_SCUTTLE));
             }
         }
 
